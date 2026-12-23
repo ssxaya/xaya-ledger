@@ -45,6 +45,12 @@ $j=Get-Content -LiteralPath (Join-Path $batch.batch 'ledger.json') -Raw -Encodin
 Assert ($j.dataset_id -eq $ds.dataset_id -and $j.rows.Count -eq 4) 'JSON identity'
 $report=Get-Content -LiteralPath (Join-Path $batch.batch 'ledger.html') -Raw -Encoding UTF8
 Assert ($report -match '<html' -and $report -notmatch '<示例&商店>') 'HTML escaped markup'
+$report=[Net.WebUtility]::HtmlDecode($report)
+Assert ($report.Contains('<span class="num">¥2.40</span>') -and $report.Contains('<span class="num">$2.40</span>') -and $report.Contains('<td class="num">-¥2.40</td>') -and -not $report.Contains('<span class="num">240</span>')) 'Report chart and table use currency symbols and major units'
+$zhReport=Invoke-Case 'xledger-output.exe' @('generate','--input',(Join-Path $batch.batch 'dataset.json'),'--formats','report','--lang','zh','--out-dir',$dir) 0
+$zhHtml=Get-Content -LiteralPath (Join-Path $zhReport.batch 'ledger.zh.html') -Raw -Encoding UTF8
+$zhHtml=[Net.WebUtility]::HtmlDecode($zhHtml)
+Assert ($zhReport.dataset_id -eq $ds.dataset_id -and $zhHtml.Contains('<span class="num">¥2.40</span>') -and $zhHtml.Contains('<td class="num">-¥2.40</td>') -and $zhHtml.Contains('<span class="num">$2.40</span>') -and $zhHtml.Contains('人民币 (¥)') -and $zhHtml.Contains('美元 ($)')) 'Chinese report symbols, currency distinctions and unchanged dataset'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $zip=[IO.Compression.ZipFile]::OpenRead((Join-Path $batch.batch 'ledger.xlsx'))
 try{

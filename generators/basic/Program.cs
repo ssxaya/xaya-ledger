@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -16,7 +16,7 @@ internal static class Basic {
             if(input==null||path==null||!new[]{"txt","csv","json"}.Contains(format)||summary&&format!="txt")throw new ArgumentException("Input/output/format required; summary-only is TXT only");
             var ds=OutputData.Load(input);
             if(format=="json")OutputData.WriteText(path,OutputData.Json(ds));
-            else if(format=="txt")OutputData.WriteAtomic(path,s=>{using(var w=new StreamWriter(s,OutputData.Utf8,4096,true)){w.Write(OutputData.Summary(ds));if(!summary){w.WriteLine("Source | Date | Time | Category | Merchant | Amount | Direction | Currency | Field status");foreach(var r in ds.rows)w.WriteLine(String.Join(" | ",new[]{Clean(r.source),Clean(r.date),Clean(r.time),Clean(r.category),Clean(r.merchant),r.amount_minor.ToString(CultureInfo.InvariantCulture),Clean(r.direction),Clean(r.currency),Clean(OutputData.FieldNotes(r))}));}}});
+            else if(format=="txt")OutputData.WriteAtomic(path,s=>{using(var w=new StreamWriter(s,OutputData.Utf8,4096,true)){w.Write(OutputData.Summary(ds));if(!summary){w.WriteLine("Source | Date | Time | Category | Merchant | Amount (minor units) | Direction | Currency | Field status");foreach(var r in ds.rows)w.WriteLine(String.Join(" | ",new[]{Clean(r.source),Clean(r.date),Clean(r.time),Clean(r.category),Clean(r.merchant),r.amount_minor.ToString(CultureInfo.InvariantCulture),Clean(r.direction),Clean(r.currency),Clean(OutputData.FieldNotes(r))}));}}});
             else {
                 string meta=path+".coverage.json";if(File.Exists(meta)||Directory.Exists(meta))throw new IOException("Coverage sidecar already exists");
                 OutputData.WriteAtomic(path,s=>{using(var w=new StreamWriter(s,new UTF8Encoding(true,true),4096,true)){w.WriteLine("source,date,time,category,merchant,amount_minor,amount_text,direction,currency,provider_transaction_id,field_status");foreach(var r in ds.rows)w.WriteLine(String.Join(",",new[]{Csv(r.source,true),Csv(r.date,true),Csv(r.time,true),Csv(r.category,true),Csv(r.merchant,true),r.amount_minor.ToString(CultureInfo.InvariantCulture),Csv(r.amount_text,true),Csv(r.direction,true),Csv(r.currency,true),Csv(r.provider_transaction_id,true),Csv(OutputData.FieldNotes(r),true)}));}});
