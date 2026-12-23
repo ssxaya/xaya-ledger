@@ -27,3 +27,7 @@ TEST-REAL.md
 *.dpapi
 *.pending
 *.sent
+
+# Local working notes
+PLAN*.md
+local-notes/
