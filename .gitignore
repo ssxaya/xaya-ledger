@@ -1,0 +1,15 @@
+# Local financial data/source test data never publish
+data/
+test-private/
+exports/
+*.sqlite*
+*.db*
+*.csv
+*.json
+*.jsonl
+*.log
+*.lock
+*.exe
+*.dll
+*.pdb
+TEST-REAL.md
