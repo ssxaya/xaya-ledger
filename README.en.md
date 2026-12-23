@@ -84,6 +84,10 @@ Exit codes: 0 success, 2 failure or waiting, 3 partial coverage or conflict. Aud
 
 In the delivery command, `--to` means recipient; use `--until` for the final report date. Generation and delivery do not implicitly sync. Each batch shares a frozen Dataset, manifest, SHA-256 hashes and coverage evidence. Confirm sender, recipients, content and attachments. Incomplete ledger delivery is blocked by default. Email supports Gmail, Outlook, QQ, 163, custom SMTP and local pickup, with current-Windows-user credential protection.
 
+HTML reports default to English. Use `--lang zh` for Simplified Chinese, or `--lang en` explicitly. Dates, amounts and Dataset identity remain unchanged.
+
+    .\xledger.exe generate report wechat:personal --month 2026-12 --lang zh --out-dir reports
+
 ### Local jobs
 
 ```powershell

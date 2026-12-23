@@ -12,7 +12,7 @@ using XLedger.Output;
 namespace XLedger {
 #pragma warning disable 0649
 internal sealed class JobConfig {
-    public string collector,source,account_fingerprint,out_dir,format,as_mode,from,to,time,mail_account;
+    public string collector,source,account_fingerprint,out_dir,format,as_mode,from,to,time,mail_account,lang;
     public int days,max_read;public bool sync_all,send,allow_partial;public string[] recipients;
 }
 internal sealed class JobDefinition {public int schema_version;public string id,collector_sha256,config_hash;public bool send_authorized;public JobConfig config;}
@@ -25,11 +25,11 @@ internal static partial class Program {
     static JobConfig ParseJob(string file){
         string raw=File.ReadAllText(file,OutputData.Utf8);Need(raw.Length<=65536,"job config size");OutputData.RejectDuplicateKeys(raw);
         var obj=Obj(Serializer.DeserializeObject(raw),"job config");
-        Keys(obj,"collector source account_fingerprint out_dir format","as_mode from to time mail_account days max_read sync_all send allow_partial recipients");
+        Keys(obj,"collector source account_fingerprint out_dir format","as_mode from to time mail_account days max_read sync_all send allow_partial recipients lang");
         var c=Serializer.Deserialize<JobConfig>(raw);c.collector=CollectorExe(c.collector);c.out_dir=Path.GetFullPath(c.out_dir);
         Need(c.source!=null&&c.source.Split(':').Length==2,"job source provider:account");foreach(var s in c.source.Split(':'))Label(s);
         Need(c.account_fingerprint!=null&&Regex.IsMatch(c.account_fingerprint,@"^[A-Za-z0-9._:-]{1,256}$"),"scheduled source identity required");
-        Need(new[]{"txt","csv","json","xlsx","md","report"}.Contains(c.format),"job format");c.as_mode=c.as_mode??(c.format=="txt"?"body":"attachment");
+        Need(new[]{"txt","csv","json","xlsx","md","report"}.Contains(c.format),"job format");if(c.lang!=null)Need(c.format=="report"&&(c.lang=="en"||c.lang=="zh"),"report language");c.as_mode=c.as_mode??(c.format=="txt"?"body":"attachment");
         Need(new[]{"body","attachment"}.Contains(c.as_mode)&&(c.as_mode!="body"||new[]{"txt","csv","json","md"}.Contains(c.format)),"job delivery mode");
         if(c.days>0)Need(c.days<=365&&c.from==null&&c.to==null,"relative report range");
         else Need(c.from!=null&&c.to!=null&&ParseDay(c.from)<=ParseDay(c.to),"explicit report range");
@@ -103,7 +103,7 @@ internal static partial class Program {
                 if(c.max_read>0)args.AddRange(new[]{"--max-read",c.max_read.ToString(CultureInfo.InvariantCulture)});
                 string output;int sync=Component("xledger.exe",args,true,out output);stages.Add(new{stage="sync",exit_code=sync});save();
                 if(sync==2||sync==3&&!c.allow_partial){status=sync==2?"blocked":"partial";exit=sync;return exit;}
-                var b=GenerateBatch(new List<string>{"--db",PathFor(a),"--source",c.source,"--from",from,"--to",to},c.format,c.out_dir);
+                var b=GenerateBatch(new List<string>{"--db",PathFor(a),"--source",c.source,"--from",from,"--to",to},c.format,c.out_dir,c.lang);
                 stages.Add(new{stage="generate",exit_code=b.Code,manifest=b.Manifest});save();
                 if(b.Code!=0&&!c.allow_partial){status="partial";exit=3;return exit;}
                 if(c.send){

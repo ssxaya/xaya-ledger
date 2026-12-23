@@ -86,6 +86,10 @@ cd dist
 
 `--to` 在邮件命令中表示收件人，日期结束使用 `--until`。生成与投递不隐式触发新采集。批次使用同一冻结 Dataset，包含 manifest、产物的 SHA-256 与覆盖证据。发送前确认发件账户、收件人、内容和附件；默认阻止不完整账单外发。邮箱配置支持 Gmail、Outlook、QQ、163、自定义 SMTP 与本地 pickup，凭据由 Windows 当前用户保护。
 
+HTML 可视化报告默认英文，中文使用 `--lang zh`；指定 `--lang en` 切回英文。日期和金额保持一致。
+
+    .\xledger.exe generate report wechat:personal --month 2026-12 --lang zh --out-dir reports
+
 ### 本地任务
 
 ```powershell

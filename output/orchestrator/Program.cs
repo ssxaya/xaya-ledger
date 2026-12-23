@@ -46,13 +46,14 @@ internal static class Orchestrator {
     static int Main(string[] argv){
         Console.OutputEncoding=OutputData.Utf8;
         try{
-            if(argv.Length==0||argv[0]=="help"||argv[0]=="--help"){Console.WriteLine("xledger-output generate [--input dataset.json | --db PATH --provider NAME --source ID | --all-sources] [--month YYYY-MM | --from DATE --to DATE] --formats txt,csv,json,xlsx,md,report --out-dir DIR [--plugins registry.json]");return 0;}
+            if(argv.Length==0||argv[0]=="help"||argv[0]=="--help"){Console.WriteLine("xledger-output generate [--input dataset.json | --db PATH --provider NAME --source ID | --all-sources] [--month YYYY-MM | --from DATE --to DATE] --formats txt,csv,json,xlsx,md,report --out-dir DIR [--lang en|zh] [--plugins registry.json]");return 0;}
             if(argv[0]!="generate")throw new ArgumentException("Unknown command");
-            var map=new Dictionary<string,string>();var valid=new HashSet<string>{"--input","--db","--provider","--source","--all-sources","--month","--from","--to","--category","--formats","--out-dir","--plugins"};
+            var map=new Dictionary<string,string>();var valid=new HashSet<string>{"--input","--db","--provider","--source","--all-sources","--month","--from","--to","--category","--formats","--out-dir","--plugins","--lang"};
             for(int i=1;i<argv.Length;i++){string k=argv[i];if(!valid.Contains(k)||map.ContainsKey(k))throw new ArgumentException("Invalid or duplicate option: "+k);if(k=="--all-sources")map.Add(k,"true");else{if(i+1>=argv.Length)throw new ArgumentException("Missing option value");map.Add(k,argv[++i]);}}
             if(!map.ContainsKey("--formats")||!map.ContainsKey("--out-dir"))throw new ArgumentException("Specify formats and output directory");
             if(map.ContainsKey("--plugins"))Register(map["--plugins"]);
             var formats=map["--formats"].Split(',');if(formats.Length==0||formats.Distinct().Count()!=formats.Length||formats.Any(x=>!Formats.ContainsKey(x)))throw new ArgumentException("Unknown or duplicate format");
+            string lang="en";if(map.ContainsKey("--lang")){lang=map["--lang"].ToLowerInvariant();if((lang!="en"&&lang!="zh")||!formats.Contains("report"))throw new ArgumentException("--lang en|zh applies to report generation");}
             string[] queryOptions={"--db","--provider","--source","--all-sources","--month","--from","--to","--category"};
             if(map.ContainsKey("--input")&&queryOptions.Any(map.ContainsKey))throw new ArgumentException("Use either input dataset or ledger query");
             string baseDir=Path.GetFullPath(map["--out-dir"]);Directory.CreateDirectory(baseDir);
@@ -66,9 +67,9 @@ internal static class Orchestrator {
             }
             var results=new List<object>();int failed=0;var frozen=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);frozen.Add(input,OutputData.HashFile(input));
             foreach(var name in formats){
-                var f=Formats[name];var path=Path.Combine(batch,"ledger."+f.extension);
+                var f=Formats[name];var path=Path.Combine(batch,name=="report"&&lang=="zh"?"ledger.zh.html":"ledger."+f.extension);
                 try{
-                    var r=Run(f.exe,new[]{"--input",input,"--format",f.option,"--out",path});
+                    var argv2=new List<string>{"--input",input,"--format",f.option,"--out",path};if(name=="report")argv2.AddRange(new[]{"--lang",lang});var r=Run(f.exe,argv2);
                     if(r.code!=0&&r.code!=3)throw new InvalidOperationException("Generator failed (exit "+r.code+")");
                     OutputData.RejectDuplicateKeys(r.output);var m=new JavaScriptSerializer().DeserializeObject(r.output) as Dictionary<string,object>;
                     if(m==null||!m.ContainsKey("dataset_id")||Convert.ToString(m["dataset_id"])!=ds.dataset_id||!m.ContainsKey("sha256")||!File.Exists(path)||Convert.ToString(m["sha256"])!=OutputData.HashFile(path)||!m.ContainsKey("row_count")||Convert.ToInt64(m["row_count"])!=ds.rows.Length||r.code!=(ds.complete?0:3))throw new InvalidDataException("Invalid generator manifest");

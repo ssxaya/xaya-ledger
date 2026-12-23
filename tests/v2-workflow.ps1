@@ -30,6 +30,13 @@ try {
  $reports=Join-Path $tmp 'reports'
  $r=Run-X @('generate','txt,csv,json,xlsx,md,report','sample-file:demo','--from','2026-01-01','--to','2026-01-01','--db',$db,'--out-dir',$reports)
  Assert ($r.results.Count -eq 6 -and $r.status -eq 'complete') 'Six format batch'
+ $enReport=Join-Path $r.batch (($r.results|Where-Object format -eq 'report').file)
+ $enHtml=[IO.File]::ReadAllText($enReport)
+ Assert ($enHtml.Contains('<html lang="en">') -and $enHtml.Contains('Cash flow report')) 'English must be default'
+ $zh=Run-X @('generate','report','sample-file:demo','--from','2026-01-01','--to','2026-01-01','--db',$db,'--out-dir',$reports,'--lang','zh')
+ $zhHtml=[IO.File]::ReadAllText((Join-Path $zh.batch $zh.results[0].file))
+ Assert ($zh.dataset_id -eq $r.dataset_id -and $zh.row_count -eq $r.row_count -and $zhHtml.Contains('<html lang="zh-CN">') -and $zhHtml.Contains('账单收支报告') -and $zhHtml.Contains('每日收支') -and $zhHtml.Contains('分类收支')) 'Chinese report localization or data identity'
+ Run-X @('generate','report','sample-file:demo','--from','2026-01-01','--to','2026-01-01','--db',$db,'--out-dir',$reports,'--lang','fr') 2|Out-Null
  $tamper=Join-Path $bin 'xledger-gen-tamper.exe'
  & (Join-Path $fr 'csc.exe') /nologo /target:exe /platform:x64 "/out:$tamper" "/r:$fr\System.Web.Extensions.dll" (Join-Path $PSScriptRoot 'fixtures\TamperGenerator.cs') (Join-Path $root 'output\common\OutputData.cs')
  if($LASTEXITCODE -ne 0){throw 'Adversarial generator compile failed'}

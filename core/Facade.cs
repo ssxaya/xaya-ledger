@@ -37,8 +37,8 @@ internal static partial class Program {
         return list;
     }
     sealed class BatchResult {public string Folder,Dataset,Manifest,Status;public int Code;public Dictionary<string,string> Outputs;}
-    static BatchResult GenerateBatch(List<string> query,string formats,string dir){
-        Directory.CreateDirectory(dir);var list=new List<string>{"generate","--formats",formats,"--out-dir",Path.GetFullPath(dir)};list.AddRange(query);
+    static BatchResult GenerateBatch(List<string> query,string formats,string dir,string lang=null){
+        Directory.CreateDirectory(dir);var list=new List<string>{"generate","--formats",formats,"--out-dir",Path.GetFullPath(dir)};list.AddRange(query);if(lang!=null)list.AddRange(new[]{"--lang",lang});
         string result;int code=Component("xledger-output.exe",list,true,out result);
         if(code!=0&&code!=3)throw new InvalidOperationException("Generation failed");
         var m=Obj(Serializer.DeserializeObject(result),"batch manifest");var folder=Path.GetFullPath(Str(m,"batch",4096));
@@ -51,11 +51,11 @@ internal static partial class Program {
         return b;
     }
     static int GenerateCli(Args a){
-        a.Only("--input","--all-sources","--db","--from","--to","--days","--month","--category","--out","--out-dir");
+        a.Only("--input","--all-sources","--db","--from","--to","--days","--month","--category","--out","--out-dir","--lang");
         Need(a.Pos.Count>=1&&a.Pos.Count<=2,"generate FORMAT[,FORMAT] [SOURCE]");
         string format=a.Pos[0],source=a.Pos.Count==2?a.Pos[1]:null;
         Need(!(a.Has("--out")&&a.Has("--out-dir")),"choose output file or folder");Need(!a.Has("--out")||!format.Contains(","),"single format for --out");
-        var b=GenerateBatch(QueryArgs(a,source),format,Path.GetFullPath(a.Get("--out-dir",Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"exports"))));
+        var b=GenerateBatch(QueryArgs(a,source),format,Path.GetFullPath(a.Get("--out-dir",Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"exports"))),a.Get("--lang"));
         if(a.Has("--out")){
             string target=Path.GetFullPath(a.Get("--out"));string file;Need(b.Outputs.TryGetValue(format,out file),"requested format not generated");
             if(File.Exists(target)||File.Exists(target+".coverage.json"))throw new IOException("Output already exists");
@@ -66,7 +66,7 @@ internal static partial class Program {
         return b.Code;
     }
     static int DeliverCli(Args a){
-        a.Only("--file","--format","--as","--to","--account","--profile","--confirm","--allow-partial","--job-key","--out-dir","--subject","--db","--input","--all-sources","--from","--until","--days","--month","--category");
+        a.Only("--file","--format","--as","--to","--account","--profile","--confirm","--allow-partial","--job-key","--out-dir","--subject","--db","--input","--all-sources","--from","--until","--days","--month","--category","--lang");
         Need(a.Pos.Count>=1&&a.Pos.Count<=2&&a.Pos[0]=="email","deliver email [SOURCE]");string source=a.Pos.Count==2?a.Pos[1]:null;
         var args=new List<string>{"send"};foreach(var k in new[]{"--to","--account","--subject","--job-key","--profile"})if(a.Has(k)){args.Add(k);args.Add(k=="--profile"?Path.GetFullPath(a.Get(k)):a.Get(k));}
         foreach(var k in new[]{"--confirm","--allow-partial"})if(a.Has(k))args.Add(k);
@@ -77,7 +77,7 @@ internal static partial class Program {
             string format=a.Get("--format","txt"),asMode=a.Get("--as",format=="txt"?"body":"attachment");
             Need(!format.Contains(",")&&new[]{"body","attachment"}.Contains(asMode),"delivery format/mode");
             if(asMode=="body")Need(new[]{"txt","csv","json","md"}.Contains(format),"file body must be text; use attachment for reports and XLSX");
-            var b=GenerateBatch(QueryArgs(a,source,true),format,Path.GetFullPath(a.Get("--out-dir",Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"exports"))));
+            var b=GenerateBatch(QueryArgs(a,source,true),format,Path.GetFullPath(a.Get("--out-dir",Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"exports"))),a.Get("--lang"));
             if(b.Code!=0&&!a.Has("--allow-partial"))throw new InvalidOperationException("Incomplete ledger cannot be delivered");
             string file;Need(b.Outputs.TryGetValue(format,out file),"format missing");
             args.AddRange(new[]{"--input",b.Dataset,"--manifest",b.Manifest});
