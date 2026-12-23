@@ -12,7 +12,7 @@ using System.Text.RegularExpressions;
 namespace XLedger {
 internal sealed class Row { public string Date,Time,Category,Merchant,AmountText,ExplicitDirection,ProviderId,Currency; public decimal Amount; }
 internal static partial class Program {
-    const string Version="0.4.0";
+    const string Version="0.5.0";
     static JavaScriptSerializer Serializer=new JavaScriptSerializer{MaxJsonLength=32*1024*1024,RecursionLimit=32};
     static string J(object o){return Serializer.Serialize(o);}
     static string Id(){return Guid.NewGuid().ToString("N");}
@@ -35,8 +35,8 @@ internal static partial class Program {
         readonly Dictionary<string,string> map=new Dictionary<string,string>(StringComparer.Ordinal);
         public string Cmd;
         public Args(string[] a){
-            Cmd=a.Length==0?"help":a[0]; 
-            var flags=new HashSet<string>{"--all","--quiet","--json","--help","--no-scroll","--synthetic","--probe","--confirm"};
+            Cmd=a.Length==0?"help":a[0];
+            var flags=new HashSet<string>{"--all","--quiet","--json","--help","--no-scroll","--synthetic","--probe","--confirm","--all-sources"};
             for(int i=1;i<a.Length;i++){
                 string k=a[i];if(!k.StartsWith("--")||map.ContainsKey(k))throw new ArgumentException("未知或重复参数。");
                 if(flags.Contains(k))map[k]="true";
@@ -204,10 +204,11 @@ internal static partial class Program {
         a.Only("--db","--json","--provider");string p=a.Get("--provider");
         Console.WriteLine(J(new{version=Version,sqlite=Db.EngineVersion(),db_exists=File.Exists(PathFor(a)),provider=p,provider_installed=p==null?(bool?)null:File.Exists(ProviderPath(p))}));return 0;
     }
-    static void CliHelp(){Console.WriteLine(@"xledger v0.4.0 | local ledger
+    static void CliHelp(){Console.WriteLine(@"xledger v0.5.0 | local ledger
   init --provider NAME --source ID (--from YYYY-MM-DD | --days N | --count N | --all) [--to YYYY-MM-DD] [--quiet] [--db PATH]
   sync --provider NAME --source ID [--overlap-days N | --from YYYY-MM-DD] [--quiet] [--db PATH]
   ingest --file capture.json [--db PATH]
+  dataset [--provider NAME --source ID | --all-sources] [--month YYYY-MM | --from DATE --to DATE] [--out NEWFILE] [--db PATH]
   status | query | summary | audit | export | staged [--provider NAME --source ID] [--from ... --to ...] [--month YYYY-MM]
   export --format csv|json [--out NEWFILE]
   resolve --staging-id ID --confirm | backup --out NEWFILE | restore --db BACKUP --out NEWFILE | doctor | self-test | benchmark --rows 2000
@@ -337,7 +338,7 @@ internal static partial class Program {
                 case "self-test":return LedgerTests();
                 case "init":return Capture(a,true);
                 case "ingest":a.Only("--db","--file");return IngestFile(a);
-                case "sync":return Capture(a,false);
+                case "sync":return Capture(a,false); case "dataset":return DatasetCommand(a);
                 case "status":case "query":case "summary":case "audit":case "export":case "staged":return ReadData(a);
                 case "resolve":return ResolveCommand(a); case "backup":case "restore":return BackupCommand(a); case "benchmark":return Benchmark(a);
                 default:throw new ArgumentException("未知命令，请运行 help。");

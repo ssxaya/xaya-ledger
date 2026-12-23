@@ -27,7 +27,7 @@ build.cmd
 cd dist
 ```
 
-生成的两个 EXE 位于 `dist/`。默认数据库为 `dist/data/ledger.sqlite`，使用 `--db` 指定其他数据库路径。
+生成的 EXE 位于 `dist/`。默认数据库为 `dist/data/ledger.sqlite`，使用 `--db` 指定其他数据库路径。
 
 ## 使用
 
@@ -82,6 +82,44 @@ xledger.exe ingest --file capture.json
 
 多个来源时，使用 `--provider` 和 `--source` 选择账户。CSV 导出附带日期覆盖信息，部分日期和冲突快照在 `staged` 中查看。
 
+## 账本输出
+
+输出程序一次读取账本数据集，独立生成文本、数据文件、结构化文档和可视化报告。
+
+| 程序 | 输出 |
+| --- | --- |
+| xledger-output | 生成任务编排与清单 |
+| xledger-gen-basic | TXT、CSV、JSON |
+| xledger-gen-document | XLSX、Markdown |
+| xledger-gen-report | HTML 可视化报告 |
+| xledger-deliver-mail | 邮件草稿、附件及投递 |
+
+在 dist 目录执行：
+
+    .\xledger-output.exe generate --provider wechat --source my-wallet --month 2026-12 --formats txt,csv,json,xlsx,md,report --out-dir exports
+
+支持 --all-sources、--from / --to、--month、--category、--db。输出目录中每次生成唯一批次，包含 Dataset、生成文件和 manifest.json。Excel 包含明细、分类、日汇总、覆盖信息与原生图表；HTML 报告可离线查看。
+
+### 独立生成
+
+    .\xledger.exe dataset --provider wechat --source my-wallet --month 2026-12 --out dataset.json
+    .\xledger-gen-basic.exe --input dataset.json --format csv --out ledger.csv
+    .\xledger-gen-document.exe --input dataset.json --format xlsx --out ledger.xlsx
+    .\xledger-gen-report.exe --input dataset.json --format html --out ledger.html
+
+### 邮件
+
+    .\xledger-deliver-mail.exe draft --input dataset.json --attach ledger.csv --out draft.eml
+    .\xledger-deliver-mail.exe preview --draft draft.eml --profile profile.json
+    .\xledger-deliver-mail.exe send --draft draft.eml --profile profile.json --confirm
+
+支持纯文本、TXT/CSV/JSON 等附件、本地 pickup 模拟投递和 SMTP STARTTLS。邮件账户、收件人及配置见 [投递器使用说明](delivery/email/README.md)。
+
+### 扩展
+
+[Dataset v1 及插件接口](protocol/DATASET.md) 定义只读快照、生成器约定、注册方式及合成示例。可独立编译其他生成器，并通过 --plugins 注册。
+
+
 ## 数据协议
 
 采集器通过 [Capture v1](protocol/capture-v1.schema.json) 交换数据。每个来源账户具有独立币种、时区与覆盖范围；金额以最小货币单位整数记录。协议示例见 [`example-bank.json`](tests/fixtures/example-bank.json)。
@@ -100,7 +138,7 @@ xledger.exe ingest --file capture.json
 .\xledger.exe benchmark --rows 2000
 ```
 
-在仓库根目录运行 `tests/run.ps1` 执行完整合成 CLI 测试。
+在仓库根目录运行 `tests/run.ps1`、`tests/output.ps1`、`delivery/email/test.ps1` 执行 CLI 集成及邮件模拟测试。运行 `tests/benchmark-output.ps1` 进行输出性能测试。
 
 ## License
 

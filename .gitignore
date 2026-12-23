@@ -18,3 +18,9 @@ dist/
 TEST-REAL.md
 !protocol/capture-v1.schema.json
 !tests/fixtures/example-bank.json
+*.xlsx
+*.eml
+*.html
+*.txt
+!protocol/dataset-v1.schema.json
+!tests/fixtures/plugin-registry.json
