@@ -1,40 +1,13 @@
-# Dataset v1 & output plugins
+# Dataset contract
 
-The ledger core exports a read-only, versioned UTF-8 JSON snapshot:
+The ledger exports Dataset v2 as a frozen, read-only JSON document. Its [schema](dataset-v2.schema.json) extends the original [v1 schema](dataset-v1.schema.json); existing v1 input remains readable by generators. Use the shared validator when implementing a generator in C#.
 
-    xledger dataset --provider wechat --source my-wallet --month 2026-12 --out dataset.json
-    xledger dataset --all-sources --from 2026-01-01 --to 2026-01-31 --out dataset.json
+The dataset contains range, filters, sources, verified rows, aggregates, warnings, dataset_id, generated_at, historical_complete and complete. For every source, verified_days, partial_days and unknown_days partition the requested interval. conflict_days are unresolved conflicts and may overlap this partition. snapshot_ids correspond to the verified days. as_of tracks the most recent verification, not the creation time of an immutable snapshot.
 
-Add --category to select a category. See [dataset-v1.schema.json](dataset-v1.schema.json).
-One SQLite read transaction collects current verified snapshots and reconciles their row counts, hashes and income/expense totals. Source account and currency remain separate; missing days are not zero.
-The snapshot contains coverage, source identity, range, filters, rows, aggregates and warnings. Dataset identity excludes generated_at and aggregates (which are independently computed and checked); it hashes the explicit ordered JSON arrays in OutputData.DatasetId. Treat dataset_id as opaque when writing a non-C# renderer. Monetary values are signed integers in currency minor units; income is positive and expense negative. Aggregate expense is positive, and net is income minus expense. Transfers and unknown direction are separate signed totals.
+v2 adds latest_sync_status, latest_sync_at, freshness_complete and pending_count at source level. Historical coverage and the newest sync are independent: complete is true only if historical coverage is complete and all relevant sources have complete freshness without unresolved observations. Older verified snapshots can still be read if a later sync fails, with the appropriate warning. Undated observations and individually confirmed delta events are available through the core conflict/observation interface, not silently included in the confirmed daily totals.
 
-## Generator interface
+Rows contain exact integer minor units, date, source, currency, direction and nullable merchant/time/category/amount_text/provider_transaction_id. field_status records known/unsupported/unknown/not_applicable/disabled reasons. Missing fields are not replaced with fabricated values. Aggregates are validated against rows and currencies are not mixed; aggregate integers must fit the exact interoperable integer range (±9,007,199,254,740,991), otherwise split the report range.
 
-A trusted local component receives:
+dataset_id is a SHA-256 of canonical data, coverage, freshness and warnings; generated_at is excluded from identity. ContentId is a separate canonical business-content identity used for repeat-delivery detection, excluding generated timestamps and freshness timestamps while preserving snapshot/transaction values, filters, coverage and field status.
 
-    xledger-gen-NAME.exe --input dataset.json --format NAME --out FILE
-
-UTF-8 stdout contains one JSON manifest with dataset_id, generator, version, status, row_count, file, sha256 and warnings. Exit 0 for verified, 3 for partial coverage, 2 for failure. Use stderr for progress. The output path is supplied by the caller, and existing paths are not overwritten. Do not change Dataset or source database. Atomically produce complete files; for multi-file formats declare sidecars in your own docs.
-
-An example independent generator uses the shared DTO/validator:
-
-    C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:exe /platform:x64 /r:System.Web.Extensions.dll /out:dist\xledger-gen-sample.exe tests\fixtures\SampleGenerator.cs output\common\OutputData.cs
-
-Register the example in a local JSON file using [plugin-registry.json](../tests/fixtures/plugin-registry.json):
-
-    dist\xledger-output.exe generate --input dataset.json --formats txt,sample --plugins tests\fixtures\plugin-registry.json --out-dir exports
-
-Registry fields: format, executable, extension. Custom format and extension must be unique. Executable must be a named xledger-gen-*.exe installed beside the output orchestrator; no shell commands or arbitrary paths. Register only trusted programs. Generators can also be called independently with a valid Dataset. A failed generator does not stop other selected formats.
-
-## Limits
-
-Maximum Dataset size 32 MiB, 100,000 rows, 1,000 sources, and 40,000 calendar days. For large histories split the date range. The core exposes verified current records; partial and conflicting data are represented as coverage metadata, not merged as verified rows. Report generation does not change the ledger.
-
-## Tests
-
-    powershell -ExecutionPolicy Bypass -File tests/output.ps1
-    powershell -ExecutionPolicy Bypass -File delivery/email/test.ps1
-    powershell -ExecutionPolicy Bypass -File tests/benchmark-output.ps1
-
-All regression test fixtures are synthetic; generated test artifacts are in ignored test-private folders.
+Generator input: --input DATASET.json --format FORMAT --out FILE. stdout returns dataset_id, generator, version, status, row_count, file, sha256, warnings. Return 0 for complete, 3 for partial, 2 for failure. The output orchestrator rechecks the immutable input, output and CSV sidecar hashes after all components have completed; a batch manifest ties outputs to the source Dataset. Delivery adapters validate provenance, coverage, recipient authorization and business idempotency before automatic delivery.

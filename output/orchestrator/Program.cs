@@ -64,20 +64,29 @@ internal static class Orchestrator {
                 var r=Run("xledger.exe",args);if(r.code!=0&&r.code!=3)throw new InvalidOperationException("Ledger query failed (exit "+r.code+")");
                 ds=OutputData.Load(input);if(r.code!=(ds.complete?0:3))throw new InvalidDataException("Ledger coverage exit code mismatch");
             }
-            var results=new List<object>();int failed=0;
+            var results=new List<object>();int failed=0;var frozen=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);frozen.Add(input,OutputData.HashFile(input));
             foreach(var name in formats){
                 var f=Formats[name];var path=Path.Combine(batch,"ledger."+f.extension);
                 try{
                     var r=Run(f.exe,new[]{"--input",input,"--format",f.option,"--out",path});
                     if(r.code!=0&&r.code!=3)throw new InvalidOperationException("Generator failed (exit "+r.code+")");
-                    var m=new JavaScriptSerializer().DeserializeObject(r.output) as Dictionary<string,object>;
+                    OutputData.RejectDuplicateKeys(r.output);var m=new JavaScriptSerializer().DeserializeObject(r.output) as Dictionary<string,object>;
                     if(m==null||!m.ContainsKey("dataset_id")||Convert.ToString(m["dataset_id"])!=ds.dataset_id||!m.ContainsKey("sha256")||!File.Exists(path)||Convert.ToString(m["sha256"])!=OutputData.HashFile(path)||!m.ContainsKey("row_count")||Convert.ToInt64(m["row_count"])!=ds.rows.Length||r.code!=(ds.complete?0:3))throw new InvalidDataException("Invalid generator manifest");
-                    if(name=="csv"&&!File.Exists(path+".coverage.json"))throw new InvalidDataException("CSV coverage sidecar missing");
+                    string expectedGenerator=Path.GetFileNameWithoutExtension(f.exe).Substring("xledger-gen-".Length);
+                    if(m.Count!=8||!m.ContainsKey("generator")||Convert.ToString(m["generator"])!=expectedGenerator||!m.ContainsKey("version")||!Regex.IsMatch(Convert.ToString(m["version"]),@"^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$")||!m.ContainsKey("status")||Convert.ToString(m["status"])!=(ds.complete?"complete":"partial")||!m.ContainsKey("file")||!String.Equals(Path.GetFullPath(Convert.ToString(m["file"])),path,StringComparison.OrdinalIgnoreCase)||!m.ContainsKey("warnings")||OutputData.Json(m["warnings"])!=OutputData.Json(ds.warnings))throw new InvalidDataException("Invalid generator identity, version, status or output path");
+                    frozen.Add(path,OutputData.HashFile(path));
+                    if(name=="csv"){
+                        string side=path+".coverage.json";if(!File.Exists(side))throw new InvalidDataException("CSV coverage sidecar missing");
+                        string content=File.ReadAllText(side,OutputData.Utf8);OutputData.RejectDuplicateKeys(content);
+                        var metadata=new JavaScriptSerializer().DeserializeObject(content) as Dictionary<string,object>;
+                        if(metadata==null||!metadata.ContainsKey("dataset_id")||Convert.ToString(metadata["dataset_id"])!=ds.dataset_id||!metadata.ContainsKey("sha256")||Convert.ToString(metadata["sha256"])!=frozen[path]||!metadata.ContainsKey("complete")||!Object.Equals(metadata["complete"],ds.complete)||!metadata.ContainsKey("filters")||OutputData.Json(metadata["filters"])!=OutputData.Json(ds.filters)||!metadata.ContainsKey("range")||OutputData.Json(metadata["range"])!=OutputData.Json(ds.range)||!metadata.ContainsKey("row_count")||Convert.ToInt64(metadata["row_count"])!=ds.rows.Length||!metadata.ContainsKey("sources")||OutputData.Json(metadata["sources"])!=OutputData.Json(ds.sources))throw new InvalidDataException("CSV sidecar evidence mismatch");
+                        frozen.Add(side,OutputData.HashFile(side));
+                    }
                     results.Add(new{format=name,status=ds.complete?"complete":"partial",file=Path.GetFileName(path),sha256=OutputData.HashFile(path)});
                 }catch(Exception e){failed++;results.Add(new{format=name,status="failed",error=e is InvalidOperationException||e is InvalidDataException||e is IOException?e.Message:e.GetType().Name});}
             }
-            string status=failed==formats.Length?"failed":failed>0||!ds.complete?"partial":"complete";
-            var manifest=new{status,ds.dataset_id,ds.complete,row_count=ds.rows.Length,batch,results,warnings=ds.warnings};OutputData.WriteText(Path.Combine(batch,"manifest.json"),OutputData.Json(manifest));Console.WriteLine(OutputData.Json(manifest));return status=="complete"?0:status=="partial"?3:2;
+            bool changed=frozen.Any(x=>!File.Exists(x.Key)||OutputData.HashFile(x.Key)!=x.Value);string status=changed||failed==formats.Length?"failed":failed>0||!ds.complete?"partial":"complete";if(changed)results.Add(new{status="failed",error="A frozen Dataset or prior output was changed by a component"});
+            var manifest=new{status,ds.dataset_id,dataset_sha256=frozen[input],content_id=OutputData.ContentId(ds),ds.complete,row_count=ds.rows.Length,batch,results,warnings=ds.warnings};OutputData.WriteText(Path.Combine(batch,"manifest.json"),OutputData.Json(manifest));Console.WriteLine(OutputData.Json(manifest));return status=="complete"?0:status=="partial"?3:2;
         }catch(Exception e){Console.Error.WriteLine(OutputData.Json(new{status="failed",error=e is ArgumentException||e is InvalidOperationException||e is InvalidDataException||e is IOException?e.Message:e.GetType().Name}));return 2;}
     }
 }

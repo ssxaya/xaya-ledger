@@ -10,9 +10,9 @@ using System.Web.Script.Serialization;
 using System.Text.RegularExpressions;
 
 namespace XLedger {
-internal sealed class Row { public string Date,Time,Category,Merchant,AmountText,ExplicitDirection,ProviderId,Currency; public decimal Amount; }
+internal sealed class Row { public string Date,Time,Category,Merchant,AmountText,ExplicitDirection,ProviderId,Currency; public decimal Amount; public int OriginalOrdinal; public string ObservationId; }
 internal static partial class Program {
-    const string Version="0.5.0";
+    const string Version="0.6.0";
     static JavaScriptSerializer Serializer=new JavaScriptSerializer{MaxJsonLength=32*1024*1024,RecursionLimit=32};
     static string J(object o){return Serializer.Serialize(o);}
     static string Id(){return Guid.NewGuid().ToString("N");}
@@ -24,7 +24,7 @@ internal static partial class Program {
     static long Num(Dictionary<string,object> r,string key){return Convert.ToInt64(r[key],CultureInfo.InvariantCulture);}
     static string Hash(string input){using(var sha=SHA256.Create())return BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(input))).Replace("-","").ToLowerInvariant();}
     static string Finger(Row r){return Hash(J(new[]{r.Date,r.Time,r.Category,r.Merchant,r.AmountText,Fen(r.Amount).ToString(CultureInfo.InvariantCulture),Direction(r),r.Currency,r.ProviderId}));}
-    static string Direction(Row r){return r.ExplicitDirection??(r.AmountText.StartsWith("-")?"expense":r.AmountText.StartsWith("+")?"income":"unknown");}
+    static string Direction(Row r){return r.ExplicitDirection??((r.AmountText??"").StartsWith("-")?"expense":(r.AmountText??"").StartsWith("+")?"income":"unknown");}
     static string DayHash(List<Row> rows){return Hash(J(rows.Select(Finger).OrderBy(x=>x,StringComparer.Ordinal).ToArray()));}
     static bool Contained(List<string> old,List<string> next){
         var counts=next.GroupBy(x=>x).ToDictionary(g=>g.Key,g=>g.Count());
@@ -33,17 +33,17 @@ internal static partial class Program {
     }
     sealed class Args {
         readonly Dictionary<string,string> map=new Dictionary<string,string>(StringComparer.Ordinal);
-        public string Cmd;
+        public string Cmd; public List<string> Pos=new List<string>();
         public Args(string[] a){
             Cmd=a.Length==0?"help":a[0];
-            var flags=new HashSet<string>{"--all","--quiet","--json","--help","--no-scroll","--synthetic","--probe","--confirm","--all-sources"};
+            var flags=new HashSet<string>{"--all","--quiet","--json","--help","--no-scroll","--synthetic","--probe","--confirm","--all-sources","--dry-run","--scheduled"};
             for(int i=1;i<a.Length;i++){
-                string k=a[i];if(!k.StartsWith("--")||map.ContainsKey(k))throw new ArgumentException("未知或重复参数。");
+                string k=a[i];if(!k.StartsWith("--")){Pos.Add(k);continue;}if(map.ContainsKey(k))throw new ArgumentException("未知或重复参数。");
                 if(flags.Contains(k))map[k]="true";
                 else {if(i+1>=a.Length||a[i+1].StartsWith("--"))throw new ArgumentException("参数缺少值："+k);map[k]=a[++i];}
             }
         }
-        public bool Has(string k){return map.ContainsKey(k);}
+        public void Set(string k,string v){if(map.ContainsKey(k))throw new ArgumentException("Duplicate argument "+k);map[k]=v;} public void Remove(string k){map.Remove(k);} public bool Has(string k){return map.ContainsKey(k);}
         public string Get(string k,string d=null){string v;return map.TryGetValue(k,out v)?v:d;}
         public int Int(string k,int def,int min,int max){string s=Get(k);int n;if(s==null)return def;if(!int.TryParse(s,out n)||n<min||n>max)throw new ArgumentException("参数超出范围："+k);return n;}
         public void Only(params string[] keys){var allowed=new HashSet<string>(keys);foreach(var k in map.Keys)if(!allowed.Contains(k))throw new ArgumentException("不支持的参数："+k);}
@@ -53,7 +53,15 @@ internal static partial class Program {
     static string PathFor(Args a){return Path.GetFullPath(a.Get("--db",DefaultDb()));}
     static void Schema(Db d) {
         long v=d.Count("SELECT user_version AS n FROM pragma_user_version");
-        if(v==2)return;
+        if(v==3){AddObservationSchema(d);return;}
+        if(v==2){
+            d.BackupTo(d.PathName+".pre-v3-"+Id()+".sqlite");
+            d.Run("BEGIN IMMEDIATE");try{
+                d.Run("ALTER TABLE transactions RENAME TO transactions_v2");
+                d.Run("CREATE TABLE transactions(record_id TEXT PRIMARY KEY,snapshot_id TEXT NOT NULL REFERENCES daily_snapshots(snapshot_id),source_ordinal INTEGER NOT NULL,date TEXT NOT NULL,time TEXT,source_category TEXT,merchant TEXT,amount_text TEXT,amount_minor INTEGER,direction TEXT NOT NULL,currency TEXT,provider_transaction_id TEXT,row_fingerprint TEXT NOT NULL,occurrence_index INTEGER NOT NULL,UNIQUE(snapshot_id,source_ordinal),UNIQUE(snapshot_id,row_fingerprint,occurrence_index))");
+                d.Run("INSERT INTO transactions SELECT * FROM transactions_v2");d.Run("DROP TABLE transactions_v2");d.Run("CREATE INDEX transactions_date ON transactions(date,source_category)");
+                AddObservationSchema(d);d.Run("PRAGMA user_version=3");d.Run("COMMIT");}catch{d.Run("ROLLBACK");throw;}return;
+        }
         if(v!=0)throw new InvalidOperationException("数据库版本不兼容，不会自动覆盖。");
         d.Run("PRAGMA journal_mode=WAL");
         d.Run("BEGIN IMMEDIATE");
@@ -61,17 +69,29 @@ internal static partial class Program {
             d.Run("CREATE TABLE IF NOT EXISTS sync_runs(run_id TEXT PRIMARY KEY,source_id TEXT NOT NULL,mode TEXT NOT NULL,requested_from TEXT,requested_to TEXT,requested_count INTEGER,started_at TEXT NOT NULL,finished_at TEXT,status TEXT NOT NULL,stop_reason TEXT,observed_from TEXT,observed_to TEXT,observed_count INTEGER,verified_days INTEGER)");
             d.Run("CREATE TABLE IF NOT EXISTS daily_snapshots(snapshot_id TEXT PRIMARY KEY,source_id TEXT NOT NULL,day TEXT NOT NULL,run_id TEXT NOT NULL REFERENCES sync_runs(run_id),revision INTEGER NOT NULL,state TEXT NOT NULL,row_count INTEGER NOT NULL,source_income_minor INTEGER NOT NULL,source_expense_minor INTEGER NOT NULL,unknown_count INTEGER NOT NULL,content_hash TEXT NOT NULL,observed_at TEXT NOT NULL,is_current INTEGER NOT NULL CHECK(is_current IN(0,1)),UNIQUE(source_id,day,revision))");
             d.Run("CREATE UNIQUE INDEX IF NOT EXISTS one_current ON daily_snapshots(source_id,day) WHERE is_current=1");
-            d.Run("CREATE TABLE IF NOT EXISTS transactions(record_id TEXT PRIMARY KEY,snapshot_id TEXT NOT NULL REFERENCES daily_snapshots(snapshot_id),source_ordinal INTEGER NOT NULL,date TEXT NOT NULL,time TEXT,source_category TEXT,merchant TEXT NOT NULL,amount_text TEXT NOT NULL,amount_minor INTEGER,direction TEXT NOT NULL,currency TEXT,provider_transaction_id TEXT,row_fingerprint TEXT NOT NULL,occurrence_index INTEGER NOT NULL,UNIQUE(snapshot_id,source_ordinal),UNIQUE(snapshot_id,row_fingerprint,occurrence_index))");
+            d.Run("CREATE TABLE IF NOT EXISTS transactions(record_id TEXT PRIMARY KEY,snapshot_id TEXT NOT NULL REFERENCES daily_snapshots(snapshot_id),source_ordinal INTEGER NOT NULL,date TEXT NOT NULL,time TEXT,source_category TEXT,merchant TEXT,amount_text TEXT,amount_minor INTEGER,direction TEXT NOT NULL,currency TEXT,provider_transaction_id TEXT,row_fingerprint TEXT NOT NULL,occurrence_index INTEGER NOT NULL,UNIQUE(snapshot_id,source_ordinal),UNIQUE(snapshot_id,row_fingerprint,occurrence_index))");
             d.Run("CREATE TABLE IF NOT EXISTS capture_receipts(run_id TEXT PRIMARY KEY,source_id TEXT NOT NULL,protocol_version INTEGER NOT NULL,original_run_id TEXT NOT NULL,payload_hash TEXT NOT NULL,currency TEXT,status TEXT NOT NULL,timezone TEXT NOT NULL)");
             d.Run("CREATE INDEX IF NOT EXISTS transactions_date ON transactions(date,source_category)");
             d.Run("CREATE TABLE IF NOT EXISTS staged_snapshots(staging_id TEXT PRIMARY KEY,run_id TEXT NOT NULL REFERENCES sync_runs(run_id),source_id TEXT NOT NULL,day TEXT NOT NULL,payload_json TEXT NOT NULL,state TEXT NOT NULL,reason TEXT NOT NULL,observed_at TEXT NOT NULL,UNIQUE(run_id,day))");
-            d.Run("PRAGMA user_version=2");d.Run("COMMIT");
+            AddObservationSchema(d);d.Run("PRAGMA user_version=3");d.Run("COMMIT");
         }catch{d.Run("ROLLBACK");throw;}
     }
-    static void RequireSchema(Db d){if(d.Count("SELECT user_version AS n FROM pragma_user_version")!=2)throw new InvalidOperationException("不是兼容的本地账本。");}
+    static void AddObservationSchema(Db d){
+        d.Run("CREATE TABLE IF NOT EXISTS observations(source_id TEXT NOT NULL,run_id TEXT NOT NULL REFERENCES sync_runs(run_id),ordinal INTEGER NOT NULL,observation_id TEXT NOT NULL PRIMARY KEY,day TEXT,payload_json TEXT NOT NULL,state TEXT NOT NULL,UNIQUE(source_id,run_id,ordinal))");
+        d.Run("CREATE INDEX IF NOT EXISTS observation_source_day ON observations(source_id,day,state)");
+        d.Run("CREATE TABLE IF NOT EXISTS day_verifications(source_id TEXT NOT NULL,day TEXT NOT NULL,run_id TEXT NOT NULL REFERENCES sync_runs(run_id),verified_at TEXT NOT NULL,PRIMARY KEY(source_id,day))");
+        d.Run("CREATE TABLE IF NOT EXISTS capture_details(run_id TEXT PRIMARY KEY REFERENCES sync_runs(run_id),semantics TEXT NOT NULL,ordering TEXT NOT NULL,metadata_json TEXT NOT NULL)");
+        d.Run("CREATE TABLE IF NOT EXISTS collector_bindings(exe_path TEXT NOT NULL COLLATE NOCASE,account TEXT NOT NULL,source_id TEXT NOT NULL,exe_hash TEXT NOT NULL,PRIMARY KEY(exe_path,account))");
+        d.Run("CREATE TABLE IF NOT EXISTS event_records(source_id TEXT NOT NULL,provider_id TEXT NOT NULL,day TEXT NOT NULL,fingerprint TEXT NOT NULL,observation_id TEXT NOT NULL REFERENCES observations(observation_id),PRIMARY KEY(source_id,provider_id))");
+        d.Run("CREATE TABLE IF NOT EXISTS observation_resolutions(resolution_id TEXT PRIMARY KEY,observation_id TEXT NOT NULL REFERENCES observations(observation_id),day TEXT NOT NULL,evidence TEXT NOT NULL,confirmed_at TEXT NOT NULL)");
+        d.Run("CREATE TABLE IF NOT EXISTS record_links(record_id TEXT PRIMARY KEY REFERENCES transactions(record_id),prior_record_id TEXT NOT NULL REFERENCES transactions(record_id),evidence TEXT NOT NULL)");
+        d.Run("CREATE TABLE IF NOT EXISTS observation_links(observation_id TEXT PRIMARY KEY REFERENCES observations(observation_id),record_id TEXT NOT NULL REFERENCES transactions(record_id))");d.Run("CREATE INDEX IF NOT EXISTS observation_record ON observation_links(record_id)");
+    }
+    static void RequireSchema(Db d){if(d.Count("SELECT user_version AS n FROM pragma_user_version")!=3)throw new InvalidOperationException("数据库需由写入命令升级后读取。");}
     static string Source(Db d,Args a,bool init){
         string s=a.Get("--source");if(a.Has("--provider")){if(s==null)throw new ArgumentException("--provider requires --source");s=Label(a.Get("--provider"))+":"+Label(s);}var known=d.Run("SELECT DISTINCT source_id FROM sync_runs ORDER BY source_id").Select(x=>TextVal(x,"source_id")).ToList();
         if(s==null && known.Count==1)s=known[0];
+        if(s!=null&&!s.Contains(":")&&!known.Contains(s)){var aliases=known.Where(x=>x.StartsWith(s+":",StringComparison.Ordinal)).ToList();if(aliases.Count==1)s=aliases[0];else if(aliases.Count>1)throw new ArgumentException("Multiple source accounts, use provider:account");}
         if(s==null)throw new ArgumentException("请使用 --provider 和 --source 指定来源，或使用完整 provider:source_id。");
         if(s.Length>130||String.IsNullOrWhiteSpace(s))throw new ArgumentException("来源名无效。");
         if(!init&&!known.Contains(s))throw new InvalidOperationException("该来源尚未初始化。");
@@ -92,28 +112,37 @@ internal static partial class Program {
     static bool Reconciles(List<Row> rows,decimal[] totals){
         return totals!=null && rows.Where(r=>Direction(r)=="expense").Sum(r=>Math.Abs(Fen(r.Amount)))==Fen(totals[0]) && rows.Where(r=>Direction(r)=="income").Sum(r=>Math.Abs(Fen(r.Amount)))==Fen(totals[1]);
     }
+    static void MarkVerified(Db d,string run,string source,string day){
+        d.Run("INSERT OR REPLACE INTO day_verifications(source_id,day,run_id,verified_at) VALUES(?,?,?,?)",source,day,run,Stamp());
+        d.Run("UPDATE staged_snapshots SET state='superseded' WHERE source_id=? AND day=? AND state IN('partial','conflict') AND run_id<>?",source,day,run);
+
+    }
     static void ApplyDay(Db d,string run,string source,string day,List<Row> rows,decimal[] totals,bool verified,string currency,ApplyStats stat,bool allowReplace=false){
         foreach(var row in rows)row.Currency=currency;
         if(!verified||!Reconciles(rows,totals)){Stage(d,run,source,day,rows,"partial","日期边界或日小计未确认",totals,null,currency);stat.partial_days++;return;}
         string hash=DayHash(rows);
-        var old=d.Run("SELECT snapshot_id,revision,content_hash,row_count,source_income_minor,source_expense_minor FROM daily_snapshots WHERE source_id=? AND day=? AND is_current=1",source,day);
-        int rev=1;
+        var old=d.Run("SELECT snapshot_id,run_id,revision,content_hash,row_count,source_income_minor,source_expense_minor FROM daily_snapshots WHERE source_id=? AND day=? AND is_current=1",source,day);
+        int rev=1;var links=new Dictionary<int,string>();
         if(old.Count>0){
             var prior=old[0];rev=(int)Num(prior,"revision")+1;
-            if(TextVal(prior,"content_hash")==hash && Num(prior,"row_count")==rows.Count && Num(prior,"source_expense_minor")==Fen(totals[0])&&Num(prior,"source_income_minor")==Fen(totals[1])){stat.verified_days++;stat.unchanged_days++;return;}
-            var priorPrints=d.Run("SELECT row_fingerprint FROM transactions WHERE snapshot_id=?",TextVal(prior,"snapshot_id")).Select(x=>TextVal(x,"row_fingerprint")).ToList();
-            var nextPrints=rows.Select(Finger).ToList();
-            if(!allowReplace&&!Contained(priorPrints,nextPrints)){Stage(d,run,source,day,rows,"conflict","已验证交易减少或替换，等待独立核对",totals,TextVal(prior,"snapshot_id"),currency);stat.conflict_days++;return;}
-            stat.changed_days++;stat.added_rows+=Math.Max(0,rows.Count-priorPrints.Count);
+            if(TextVal(prior,"content_hash")==hash && Num(prior,"row_count")==rows.Count && Num(prior,"source_expense_minor")==Fen(totals[0])&&Num(prior,"source_income_minor")==Fen(totals[1])){MarkVerified(d,run,source,day);ResolvePendingDay(d,source,run,day,rows);stat.verified_days++;stat.unchanged_days++;return;}
+            var previous=PriorRows(d,TextVal(prior,"snapshot_id"));
+            var order=d.Run("SELECT ordering FROM capture_details WHERE run_id IN (?,?)",TextVal(prior,"run_id"),run);
+            bool stable=order.Count==2&&order.All(x=>TextVal(x,"ordering")=="stable");
+            var matched=MatchPrior(previous,rows,stable,out links);
+            if(!allowReplace&&!matched){Stage(d,run,source,day,rows,"conflict","已验证交易减少或替换，等待独立核对",totals,TextVal(prior,"snapshot_id"),currency);stat.conflict_days++;return;}
+            stat.changed_days++;stat.added_rows+=Math.Max(0,rows.Count-previous.Count);
         }else{stat.new_days++;stat.added_rows+=rows.Count;}
         var snapshot=Id();d.Run("UPDATE daily_snapshots SET is_current=0 WHERE source_id=? AND day=? AND is_current=1",source,day);
         d.Run("INSERT INTO daily_snapshots(snapshot_id,source_id,day,run_id,revision,state,row_count,source_income_minor,source_expense_minor,unknown_count,content_hash,observed_at,is_current) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,1)",snapshot,source,day,run,rev,"verified",rows.Count,Fen(totals[1]),Fen(totals[0]),rows.Count(x=>Direction(x)=="unknown"),hash,Stamp());
         var seen=new Dictionary<string,int>();int ordinal=0;
         foreach(var r in rows) {
             string fp=Finger(r);int occurrence;seen.TryGetValue(fp,out occurrence);seen[fp]=++occurrence;
-            d.Run("INSERT INTO transactions(record_id,snapshot_id,source_ordinal,date,time,source_category,merchant,amount_text,amount_minor,direction,currency,provider_transaction_id,row_fingerprint,occurrence_index) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",Id(),snapshot,++ordinal,r.Date,r.Time,r.Category,r.Merchant,r.AmountText,Fen(r.Amount),Direction(r),currency,r.ProviderId,fp,occurrence);
+            string recordId=Id();
+            d.Run("INSERT INTO transactions(record_id,snapshot_id,source_ordinal,date,time,source_category,merchant,amount_text,amount_minor,direction,currency,provider_transaction_id,row_fingerprint,occurrence_index) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",recordId,snapshot,++ordinal,r.Date,r.Time,r.Category,r.Merchant,r.AmountText,Fen(r.Amount),Direction(r),currency,r.ProviderId,fp,occurrence);
+            if(r.ObservationId!=null)d.Run("INSERT OR IGNORE INTO observation_links VALUES(?,?)",r.ObservationId,recordId);string prev;if(links.TryGetValue(ordinal-1,out prev))d.Run("INSERT INTO record_links VALUES(?,?,?)",recordId,prev,"unique compatible match");
         }
-        stat.verified_days++;
+        MarkVerified(d,run,source,day);ResolvePendingDay(d,source,run,day,rows);stat.verified_days++;
     }
     static ApplyStats Apply(Db d,string run,string source,RangeResult result,string from,string to,string currency){
         var stat=new ApplyStats();
@@ -130,10 +159,14 @@ internal static partial class Program {
     static List<Dictionary<string,object>> CurrentDays(Db d,string s){return d.Run("SELECT day,row_count,source_income_minor,source_expense_minor,unknown_count,observed_at FROM daily_snapshots WHERE source_id=? AND is_current=1 ORDER BY day",s);}
     static string SyncFrom(Db d,string source,int overlap){
         var days=CurrentDays(d,source).Select(x=>TextVal(x,"day")).ToList();
-        if(days.Count==0)throw new InvalidOperationException("没有完整初始化日期；请先初始化。");
-        DateTime from=ParseDay(days.Last()).AddDays(-overlap+1), min=ParseDay(days.First());
-        if(from<min)from=min;
-        var set=new HashSet<string>(days);for(DateTime t=min;t<=ParseDay(days.Last());t=t.AddDays(1))if(!set.Contains(Iso(t))){if(t<from)from=t;break;}
+        var starts=d.Run("SELECT requested_from,observed_from FROM sync_runs WHERE source_id=?",source).SelectMany(x=>new[]{TextVal(x,"requested_from"),TextVal(x,"observed_from")}).Where(x=>x!=null).ToList();
+        starts.AddRange(days);
+        if(starts.Count==0)throw new InvalidOperationException("没有日期锚点，请明确指定补采起始日期。");
+        DateTime min=ParseDay(starts.OrderBy(x=>x,StringComparer.Ordinal).First());if(days.Count==0)return Iso(min);
+        DateTime last=ParseDay(days.Last()),from=last.AddDays(-overlap+1);if(from<min)from=min;
+        var set=new HashSet<string>(days);for(DateTime t=min;t<=last;t=t.AddDays(1))if(!set.Contains(Iso(t))){if(t<from)from=t;break;}
+        var staged=d.Run("SELECT min(day) AS day FROM staged_snapshots WHERE source_id=? AND state IN('partial','conflict')",source);
+        if(staged.Count>0&&TextVal(staged[0],"day")!=null){var earliest=ParseDay(TextVal(staged[0],"day"));if(earliest<from)from=earliest;}
         return Iso(from);
     }
     static int Capture(Args a,bool init){return InvokeProvider(a,init);}
@@ -145,14 +178,14 @@ internal static partial class Program {
         return new{complete=missing.Count==0,covered_days=days.Count,unknown_days=missing,as_of=days.Count==0?null:TextVal(days.Last(),"observed_at")};
     }
     static List<Dictionary<string,object>> QueryRows(Db d,string source,string from,string to,string cat){
-        const string select="SELECT t.date,t.time,t.source_category AS category,t.merchant,t.amount_text,t.amount_minor,t.direction,t.currency,t.provider_transaction_id FROM transactions t JOIN daily_snapshots s ON t.snapshot_id=s.snapshot_id WHERE s.is_current=1 AND s.source_id=? AND t.date BETWEEN ? AND ?";
+        const string select="SELECT t.record_id,t.date,t.time,t.source_category AS category,t.merchant,t.amount_text,t.amount_minor,t.direction,t.currency,t.provider_transaction_id FROM transactions t JOIN daily_snapshots s ON t.snapshot_id=s.snapshot_id WHERE s.is_current=1 AND s.source_id=? AND t.date BETWEEN ? AND ?";
         return cat==null?d.Run(select+" ORDER BY t.date DESC,t.source_ordinal",source,from,to):d.Run(select+" AND t.source_category=? ORDER BY t.date DESC,t.source_ordinal",source,from,to,cat);
     }
     static int ReadData(Args a){
         a.Only("--db","--provider","--source","--from","--to","--category","--month","--json","--format","--out");
         string path=PathFor(a);
         using(var d=new Db(path,false)){
-            RequireSchema(d);if(a.Cmd=="status"&&!a.Has("--source")&&!a.Has("--provider")){Console.WriteLine(J(new{sources=d.Run("SELECT source_id,count(DISTINCT CASE WHEN is_current=1 THEN day END) AS verified_days FROM daily_snapshots GROUP BY source_id ORDER BY source_id")}));return 0;}string source=Source(d,a,false);
+            RequireSchema(d);if(a.Cmd=="status"&&!a.Has("--source")&&!a.Has("--provider")){Console.WriteLine(J(new{sources=d.Run("SELECT c.source_id,count(DISTINCT CASE WHEN s.is_current=1 THEN s.day END) AS verified_days FROM (SELECT DISTINCT source_id FROM capture_receipts) c LEFT JOIN daily_snapshots s ON c.source_id=s.source_id GROUP BY c.source_id ORDER BY c.source_id")}));return 0;}string source=Source(d,a,false);
             if(a.Cmd=="status"){
                 var last=d.Run("SELECT run_id,status,stop_reason,requested_from,requested_to,observed_count,finished_at,verified_days FROM sync_runs WHERE source_id=? ORDER BY started_at DESC LIMIT 1",source);
                 var covered=CurrentDays(d,source);Console.WriteLine(J(new{source,verified_day_count=covered.Count,first_day=covered.Count==0?null:TextVal(covered.First(),"day"),last_day=covered.Count==0?null:TextVal(covered.Last(),"day"),latest_run=last,staged_count=d.Count("SELECT count(*) AS n FROM staged_snapshots WHERE source_id=?",source)}));return 0;
@@ -177,7 +210,14 @@ internal static partial class Program {
                     bool ok=actual.Count==Num(snap,"row_count")&&DayHash(actual)==TextVal(snap,"content_hash")&&Reconciles(actual,new decimal[]{Num(snap,"source_expense_minor")/100m,Num(snap,"source_income_minor")/100m});
                     if(!ok)mismatch++;checkedDays++;
                 }
-                Console.WriteLine(J(new{source,from=f,to=t,coverage,checked_days=checkedDays,mismatched_days=mismatch}));return mismatch==0?0:3;
+                int expected=(end-start).Days+1;
+                var active=d.Count("SELECT count(*) AS n FROM staged_snapshots WHERE source_id=? AND day BETWEEN ? AND ? AND state IN('partial','conflict')",source,f,t);
+                long pending=d.Count("SELECT count(*) AS n FROM observations WHERE source_id=? AND state='pending' AND (day IS NULL OR day BETWEEN ? AND ?)",source,f,t);
+                var recent=d.Run("SELECT status FROM sync_runs WHERE source_id=? AND COALESCE(requested_from,observed_from,'0000-01-01')<=? AND COALESCE(requested_to,observed_to,'9999-12-31')>=? ORDER BY started_at DESC,rowid DESC LIMIT 1",source,t,f);
+                bool historical=mismatch==0&&checkedDays==expected&&active==0;
+                bool fresh=recent.Count>0&&TextVal(recent[0],"status")=="complete"&&pending==0&&active==0;
+                bool complete=historical&&fresh;
+                Console.WriteLine(J(new{source,from=f,to=t,coverage,checked_days=checkedDays,mismatched_days=mismatch,active_conflicts=active,pending_observations=pending,historical_complete=historical,freshness_complete=fresh,complete}));return complete?0:3;
             }
             if(a.Cmd=="export"){
                 string fmt=a.Get("--format","csv");if(fmt!="csv"&&fmt!="json")throw new ArgumentException("format 只能为 csv 或 json。");
@@ -204,7 +244,13 @@ internal static partial class Program {
         a.Only("--db","--json","--provider");string p=a.Get("--provider");
         Console.WriteLine(J(new{version=Version,sqlite=Db.EngineVersion(),db_exists=File.Exists(PathFor(a)),provider=p,provider_installed=p==null?(bool?)null:File.Exists(ProviderPath(p))}));return 0;
     }
-    static void CliHelp(){Console.WriteLine(@"xledger v0.5.0 | local ledger
+    static void CliHelp(){Console.WriteLine(@"xledger | local ledger
+  sync COLLECTOR.exe [--source provider:account] [--days N | --from DATE --to DATE | --count N | --all] [--max-read N]
+  capture COLLECTOR.exe [range options] [--out NEWFILE]
+  ingest CAPTURE.json | query SOURCE | audit SOURCE | summary SOURCE | conflicts list SOURCE
+  generate FORMAT SOURCE --month YYYY-MM --out FILE
+  setup email | deliver email SOURCE --format csv --to ADDRESS --month YYYY-MM
+  job add ID --config FILE | job list | job run ID --dry-run | job resume ID --confirm | job pause ID
   init --provider NAME --source ID (--from YYYY-MM-DD | --days N | --count N | --all) [--to YYYY-MM-DD] [--quiet] [--db PATH]
   sync --provider NAME --source ID [--overlap-days N | --from YYYY-MM-DD] [--quiet] [--db PATH]
   ingest --file capture.json [--db PATH]
@@ -231,12 +277,15 @@ internal static partial class Program {
             var added=rows.Concat(new[]{mk("新的一笔","-0.01")}).ToList();apply(added,new decimal[]{2.41m,0},true,"run5");
             Assert(d.Count("SELECT count(*) AS n FROM transactions t JOIN daily_snapshots s ON s.snapshot_id=t.snapshot_id WHERE s.is_current=1")==4,"addition published");
             Assert(d.Count("SELECT count(*) AS n FROM daily_snapshots")==2,"revision retained");
+            Assert(d.Count("SELECT count(*) AS n FROM staged_snapshots WHERE state IN('partial','conflict')")==0,"verified replacement supersedes old pending conflicts");Assert(d.Count("SELECT count(*) AS n FROM day_verifications WHERE source_id=?",source)==1,"verification timestamp tracked");
             Assert(d.Run("SELECT merchant FROM transactions WHERE merchant=?","测试商户").Count==4,"UTF8 roundtrip and duplicate handling");
             Assert(Fen(-0.01m)==-1,"cent precision");
+            Dictionary<int,string> mlinks;var prior2=new List<PriorRow>{new PriorRow{Id="a",Row=mk("X","-1.20")},new PriorRow{Id="b",Row=mk("X","-1.20")}};Assert(!MatchPrior(prior2,new List<Row>{mk("X","-1.20")},true,out mlinks),"ambiguous duplicate removal stays conflict");Assert(MatchPrior(prior2,new List<Row>{mk("X","-1.20"),mk("X","-1.20"),mk("Y","-2.00")},true,out mlinks)&&mlinks.Count==0,"duplicate count matched without invented identity");
             d.Run("BEGIN IMMEDIATE");d.Run("UPDATE daily_snapshots SET is_current=0");d.Run("ROLLBACK");
             Assert(d.Count("SELECT count(*) AS n FROM daily_snapshots WHERE is_current=1")==1,"atomic rollback");
             string backup=Path.Combine(folder,"backup.sqlite");d.BackupTo(backup);using(var b=new Db(backup,false)){RequireSchema(b);Assert(b.Count("SELECT count(*) AS n FROM daily_snapshots")==2,"backup roundtrip");}
             Assert(SyncFrom(d,source,7)=="2026-01-02","sync begins at established first day");
+            StartRun(d,"first-partial","gap","init","2026-01-01","2026-01-03",0);Assert(SyncFrom(d,"gap",7)=="2026-01-01","can resume zero verified days");
             Assert(QueryRows(d,source,"2026-01-01","2026-01-03",null).Count==4,"query only current snapshot");
             var a1=mk("A","-1.00");a1.Date="2026-01-03";
             var a2=mk("B","-2.00");a2.Date="2026-01-02";
@@ -259,7 +308,7 @@ internal static partial class Program {
             ResolveStaged(d,source,fresh,true);
             Assert(QueryRows(d,source,"2026-01-02","2026-01-02",null).Count==3&&d.Count("SELECT count(*) AS n FROM daily_snapshots WHERE source_id=?",source)==3,"confirmed correction switches version but retains history");
         }
-        Console.WriteLine("PASS: 19 local SQLite ledger assertions (synthetic)");
+        Console.WriteLine("PASS: 24 local SQLite ledger assertions (synthetic)");
         // Only the uniquely named synthetic test files created here, no real账单.
         foreach(var name in new[]{"test.sqlite","test.sqlite-wal","test.sqlite-shm","backup.sqlite","backup.sqlite-wal","backup.sqlite-shm"}){var f=Path.Combine(folder,name);if(File.Exists(f))File.Delete(f);}
         Directory.Delete(folder,false);
@@ -304,7 +353,7 @@ internal static partial class Program {
         if(current.Count!=1||TextVal(current[0],"snapshot_id")!=Convert.ToString(basis))throw new InvalidOperationException("原有效版本已变化，请重新采集核对。");
         var rows=new List<Row>();foreach(var x in (object[])obj["rows"]){
             var r=(Dictionary<string,object>)x;var row=new Row{Date=TextVal(r,"date"),Time=TextVal(r,"time"),Category=TextVal(r,"category"),Merchant=TextVal(r,"merchant"),AmountText=TextVal(r,"amount_text"),Amount=Num(r,"amount_minor")/100m,ExplicitDirection=TextVal(r,"direction"),Currency=TextVal(r,"currency"),ProviderId=TextVal(r,"provider_transaction_id")};
-            if(row.Date!=day||!ValidTime(row.Time)||String.IsNullOrEmpty(row.Merchant)||String.IsNullOrEmpty(row.AmountText))throw new InvalidOperationException("候选字段不合法。");
+            if(row.Date!=day||!ValidTime(row.Time))throw new InvalidOperationException("候选字段不合法。");
             rows.Add(row);
         }
         if(obj["source_income_minor"]==null||obj["source_expense_minor"]==null)throw new InvalidOperationException("候选无完整对账依据。");
@@ -332,13 +381,22 @@ internal static partial class Program {
         Console.OutputEncoding=new UTF8Encoding(false);
         try{
             var a=new Args(argv);
+            if(a.Cmd=="ingest"&&a.Pos.Count==1){a.Set("--file",a.Pos[0]);a.Pos.Clear();}
+            if(a.Cmd=="conflicts"&&a.Pos.Count>0&&a.Pos[0]=="list"){a.Cmd="observations";a.Pos.RemoveAt(0);}
+            if(new[]{"query","summary","audit","status","dataset","observations","staged","export"}.Contains(a.Cmd)&&a.Pos.Count==1){a.Set("--source",a.Pos[0]);a.Pos.Clear();}
+            if(new[]{"query","summary","audit","dataset","export"}.Contains(a.Cmd)&&a.Has("--days")){
+                Need(!a.Has("--month")&&!a.Has("--from"),"choose date range");DateTime end=ParseDay(a.Get("--to",Iso(ChinaToday())));a.Set("--from",Iso(end.AddDays(-a.Int("--days",0,1,40000)+1)));a.Remove("--days");
+            }
+            if(a.Pos.Count>0&&!new[]{"sync","capture","doctor","generate","deliver","setup","source","job","conflicts"}.Contains(a.Cmd))throw new ArgumentException("Unexpected positional argument");
             switch(a.Cmd){
+                case "source":if(a.Pos.Count==1&&a.Pos[0]=="list"){a.Cmd="status";a.Pos.Clear();if(!File.Exists(PathFor(a))){Console.WriteLine(J(new{sources=new object[0]}));return 0;}return ReadData(a);}throw new ArgumentException("source list; first sync registers a source");
+                case "conflicts":return ConflictCommand(a);case "job":return JobCommand(a);case "generate":return GenerateCli(a);case "deliver":return DeliverCli(a);case "setup":if(a.Pos.Count==1&&a.Pos[0]=="email"){a.Only();string output;return Component("xledger-mail.exe",new[]{"setup"},false,out output);}throw new ArgumentException("setup email");
                 case "help":case "--help":case "-h":CliHelp();return 0;
-                case "doctor":return Doctor(a);
+                case "doctor":if(a.Pos.Count==1){int c;Console.WriteLine(ReadCollector(CollectorExe(a.Pos[0]),"doctor",false,out c));return c;}return Doctor(a);
                 case "self-test":return LedgerTests();
                 case "init":return Capture(a,true);
                 case "ingest":a.Only("--db","--file");return IngestFile(a);
-                case "sync":return Capture(a,false); case "dataset":return DatasetCommand(a);
+                case "capture":return DirectCapture(a,false);case "sync":return a.Pos.Count>0?DirectCapture(a,true):Capture(a,false);case "observations":return ObservationsCommand(a); case "dataset":return DatasetCommand(a);
                 case "status":case "query":case "summary":case "audit":case "export":case "staged":return ReadData(a);
                 case "resolve":return ResolveCommand(a); case "backup":case "restore":return BackupCommand(a); case "benchmark":return Benchmark(a);
                 default:throw new ArgumentException("未知命令，请运行 help。");

@@ -125,9 +125,9 @@ namespace XLedger.Mail {
             finally{if(clear!=null)Array.Clear(clear,0,clear.Length);}
         }
         static void UpdateSecret(MailAccount a,SecretBox value){
-            Protect(a,value);ChangeAccounts(s=>{
+            string previous=a.protected_secret;Protect(a,value);ChangeAccounts(s=>{
                 var old=s.accounts.SingleOrDefault(x=>x.alias==a.alias);
-                if(old!=null&&old.email==a.email&&old.host==a.host)old.protected_secret=a.protected_secret;
+                if(old==null||!Entropy(a).SequenceEqual(Entropy(old))||old.protected_secret!=previous)throw new ArgumentException("Account reauthorized or changed concurrently; retry.");old.protected_secret=a.protected_secret;
             });
         }
         static Profile ProfileFrom(MailAccount a,string[] to){
@@ -169,7 +169,7 @@ namespace XLedger.Mail {
             SecretBox secrets=null;
             if(provider=="pickup"){
                 acct.pickup_directory=Path.GetFullPath(a.Get("--pickup-directory")??Ask("Local pickup output directory",Path.Combine(MailHome(),"pickup")));
-                acct.status="verified_local";
+                ProbePickup(acct.pickup_directory);acct.status="verified_local";
             }else{
                 switch(provider){
                     case "gmail":acct.host="smtp.gmail.com";acct.port=587;acct.tls="starttls";acct.auth="oauth2";break;
@@ -234,7 +234,7 @@ namespace XLedger.Mail {
             if(cmd=="reauthorize"){
                 args.Only();
                 SecretBox value;
-                if(acct.auth=="oauth2")value=BrowserAuthorize(acct,Unprotect(acct));
+                if(acct.auth=="oauth2"){SecretBox previous=null;try{previous=Unprotect(acct);}catch(ArgumentException){}value=BrowserAuthorize(acct,previous);}
                 else if(acct.auth=="password"){string password=Secret("New authorization code/password");if(String.IsNullOrWhiteSpace(password))throw new ArgumentException("Missing credential.");value=new SecretBox{password=password};}
                 else throw new ArgumentException("This account has no credential to renew.");
                 Protect(acct,value);
@@ -243,7 +243,7 @@ namespace XLedger.Mail {
             using(var transport=Provider(ProfileFrom(acct,new string[0])))transport.Authenticate(ProfileFrom(acct,new string[0]));
             if(cmd=="reauthorize")ChangeAccounts(s=>FindAccount(s,alias).protected_secret=acct.protected_secret);
             if(acct.provider=="pickup")RecordStatus(acct,"verified_local");
-            Console.WriteLine(OutputData.Json(new{status=acct.status,account=alias,authenticated=acct.provider!="pickup",mail_sent=false}));return 0;
+            Console.WriteLine(OutputData.Json(new{status=acct.status,account=alias,connected=acct.provider!="pickup",tls_established=acct.provider!="pickup",authenticated=acct.provider!="pickup"&&acct.auth!="none",mail_sent=false}));return 0;
         }
     }
 }

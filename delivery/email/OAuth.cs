@@ -59,6 +59,10 @@ namespace XLedger.Mail {
             }
             throw new ArgumentException("OAuth browser authorization timed out.");
         }
+        sealed class OAuthExchangeException:ArgumentException {
+            public string Kind;
+            public OAuthExchangeException(string kind):base("OAuth token exchange failed ("+kind+")."){Kind=kind;}
+        }
         static Dictionary<string,object> Exchange(MailAccount a,Dictionary<string,string> form){
             try{
                 // Token endpoint is fixed to the chosen official provider; never follow redirects.
@@ -76,7 +80,7 @@ namespace XLedger.Mail {
                         return JsonSerializer().Deserialize<Dictionary<string,object>>(Utf8.GetString(buffer.ToArray()));
                     }
                 }
-            }catch{throw new ArgumentException("OAuth token exchange/refresh failed. Verify the registered client, provider permissions and authorization.");}
+            }catch(WebException ex){var response=ex.Response as HttpWebResponse;if(response==null)throw new OAuthExchangeException("transient");using(response){int status=(int)response.StatusCode;if(status==429||status>=500)throw new OAuthExchangeException("transient");string error=null;try{using(var stream=response.GetResponseStream())using(var rr=new StreamReader(stream,Utf8)){char[] buffer=new char[4096];int n=rr.ReadBlock(buffer,0,buffer.Length);var obj=JsonSerializer().Deserialize<Dictionary<string,object>>(new string(buffer,0,n));error=TokenString(obj,"error");}}catch{}throw new OAuthExchangeException(error=="invalid_grant"?"reauthorize":"config_error");}}catch(OAuthExchangeException){throw;}catch(IOException){throw new OAuthExchangeException("transient");}catch{throw new OAuthExchangeException("config_error");}
         }
         static string TokenString(Dictionary<string,object> values,string key){
             object item;return values!=null&&values.TryGetValue(key,out item)?item as string:null;
@@ -120,6 +124,10 @@ namespace XLedger.Mail {
         }
         static string OAuthAccess(MailAccount a){
             if(a==null)throw new ArgumentException("OAuth2 requires a managed account.");
+            Directory.CreateDirectory(MailHome());
+            using(var gate=new FileStream(Path.Combine(MailHome(),"oauth-"+NormalAlias(a.alias)+".lock"),FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None)){
+            var current=FindAccount(ReadAccounts(),a.alias);if(!Entropy(a).SequenceEqual(Entropy(current)))throw new ArgumentException("Account configuration changed; retry.");
+            a.protected_secret=current.protected_secret;
             SecretBox s=Unprotect(a);DateTime expiration;
             if(!String.IsNullOrWhiteSpace(s.access_token)&&DateTime.TryParse(s.expires_at,CultureInfo.InvariantCulture,DateTimeStyles.RoundtripKind,out expiration)&&expiration.ToUniversalTime()>DateTime.UtcNow.AddMinutes(2))return s.access_token;
             if(String.IsNullOrWhiteSpace(s.refresh_token)||String.IsNullOrWhiteSpace(s.client_id)){
@@ -129,7 +137,8 @@ namespace XLedger.Mail {
                 var form=new Dictionary<string,string>{{"grant_type","refresh_token"},{"refresh_token",s.refresh_token}};
                 if(a.provider=="outlook")form["scope"]=OAuthScope(a);
                 ClientValues(a,s,form);s=Tokens(s,Exchange(a,form),false);UpdateSecret(a,s);return s.access_token;
-            }catch(ArgumentException){RecordStatus(a,"reauthorize");throw new ArgumentException("OAuth authorization could not refresh; use accounts reauthorize.");}
+            }catch(OAuthExchangeException ex){RecordStatus(a,ex.Kind);throw;}catch(ArgumentException){RecordStatus(a,"config_error");throw new ArgumentException("OAuth token response invalid; verify account configuration.");}
+            }
         }
     }
 }

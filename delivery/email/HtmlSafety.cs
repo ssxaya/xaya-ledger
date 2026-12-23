@@ -48,11 +48,11 @@ namespace XLedger.Mail {
                 b.Append("<p>Conflict dates: ").Append(EscapeHtml(String.Join(", ",source.conflict_days))).Append("</p>");
             }
             b.Append("<h2>Records</h2><table border=\"1\" cellpadding=\"5\" style=\"border-collapse: collapse\"><thead><tr>");
-            foreach(string header in new[]{"Source","Date","Time","Category","Merchant","Amount text","Currency","Amount (minor units)","Direction","Transaction ID"})b.Append("<th style=\"background-color: #e7edf5\">").Append(header).Append("</th>");
+            foreach(string header in new[]{"Source","Date","Time","Category","Merchant","Amount text","Currency","Amount (minor units)","Direction","Transaction ID","Field status"})b.Append("<th style=\"background-color: #e7edf5\">").Append(header).Append("</th>");
             b.Append("</tr></thead><tbody>");
             foreach(var row in ds.rows){
                 b.Append("<tr>");
-                foreach(string cell in new[]{row.source,row.date,row.time,row.category,row.merchant,row.amount_text,row.currency,row.amount_minor.ToString(System.Globalization.CultureInfo.InvariantCulture),row.direction,row.provider_transaction_id})b.Append("<td>").Append(EscapeHtml(cell)).Append("</td>");
+                foreach(string cell in new[]{row.source,row.date,row.time,row.category,row.merchant,row.amount_text,row.currency,row.amount_minor.ToString(System.Globalization.CultureInfo.InvariantCulture),row.direction,row.provider_transaction_id,XLedger.Output.OutputData.FieldNotes(row)})b.Append("<td>").Append(EscapeHtml(cell)).Append("</td>");
                 b.Append("</tr>");
                 if(b.Length>MaxBody)throw new ArgumentException("Detailed HTML exceeds body limit. Use a smaller Dataset range or attach the file.");
             }

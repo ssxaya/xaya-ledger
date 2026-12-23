@@ -16,14 +16,14 @@ namespace XLedger.Mail {
     public sealed class FrozenAttachment {
         public string name { get; set; }
         public string bytes_base64 { get; set; }
-        public string sha256 { get; set; }
+        public string sha256 { get; set; } public string business_sha256 { get; set; }
     }
     public sealed class Draft {
         public int schema_version { get; set; }
         public string subject { get; set; }
         public string body { get; set; }
         public string html_body { get; set; }
-        public string dataset_id { get; set; }
+        public string dataset_id { get; set; } public string dataset_content_id { get; set; } public string body_kind { get; set; } public string freeze_sha256 { get; set; }
         public string from_date { get; set; }
         public string to_date { get; set; }
         public bool? complete { get; set; }
@@ -122,14 +122,15 @@ namespace XLedger.Mail {
         }
         static string DraftDigest(Draft d) {
             var canonical=new{d.schema_version,d.subject,d.body,d.dataset_id,d.from_date,d.to_date,d.complete,attachments=d.attachments.Select(x=>new{x.name,x.sha256}).ToArray()};
-            return Sha(Utf8.GetBytes(JsonSerializer().Serialize(canonical)+(d.html_body==null?"":"\nHTML\n"+d.html_body)));
+            return Sha(Utf8.GetBytes(JsonSerializer().Serialize(canonical)+(d.html_body==null?"":"\nHTML\n"+d.html_body)+(d.dataset_content_id==null?"":"\nCONTENT\n"+d.dataset_content_id+"\n"+d.body_kind+"\n"+JsonSerializer().Serialize(d.attachments.Select(x=>x.business_sha256).ToArray()))));
         }
         static string DraftPath(string requested) {
             return requested.EndsWith(".eml",StringComparison.OrdinalIgnoreCase)?requested+".draft.json":requested;
         }
         static Draft LoadDraft(string path) {
-            var d=JsonSerializer().Deserialize<Draft>(ReadSmall(DraftPath(path),MaxDraft));
+            string raw=ReadSmall(DraftPath(path),MaxDraft);OutputData.RejectDuplicateKeys(raw);var d=JsonSerializer().Deserialize<Draft>(raw);
             ValidateDraft(d);
+            if(d.freeze_sha256!=null&&d.freeze_sha256!=DraftDigest(d)||d.dataset_id!=null&&d.freeze_sha256==null)throw new ArgumentException("Unverified or modified dataset draft; regenerate it.");
             if(path.EndsWith(".eml",StringComparison.OrdinalIgnoreCase)&&
                 (!File.Exists(path)||String.IsNullOrEmpty(d.eml_sha256)||!String.Equals(OutputData.HashFile(path),d.eml_sha256,StringComparison.OrdinalIgnoreCase)))
                 throw new ArgumentException("EML and its draft metadata differ. Regenerate the draft.");
@@ -194,28 +195,48 @@ namespace XLedger.Mail {
             }
         }
         static Profile Dummy() {return new Profile{from="draft@xledger.invalid",to=new[]{"recipient@xledger.invalid"}};}
+        static Dictionary<string,string> BatchProof(string manifest,string input,Dataset ds){
+            var hashes=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);if(manifest==null)return hashes;
+            if(ds==null||input==null)throw new ArgumentException("Manifest requires an input Dataset.");
+            string raw=ReadSmall(manifest,1024*1024);OutputData.RejectDuplicateKeys(raw);
+            var m=JsonSerializer().DeserializeObject(raw) as Dictionary<string,object>;
+            if(m==null||!m.ContainsKey("dataset_id")||Convert.ToString(m["dataset_id"])!=ds.dataset_id||!m.ContainsKey("dataset_sha256")||Convert.ToString(m["dataset_sha256"])!=OutputData.HashFile(input)||!m.ContainsKey("content_id")||Convert.ToString(m["content_id"])!=OutputData.ContentId(ds)||!m.ContainsKey("status")||Convert.ToString(m["status"])!=(ds.complete?"complete":"partial"))throw new ArgumentException("Batch provenance verification failed.");
+            string root=Path.GetDirectoryName(Path.GetFullPath(manifest));
+            var results=m["results"] as object[];if(results==null||results.Length==0)throw new ArgumentException("Missing result manifest.");
+            foreach(var v in results){
+                var r=v as Dictionary<string,object>;if(r==null||!r.ContainsKey("status")||Convert.ToString(r["status"])!=(ds.complete?"complete":"partial"))throw new ArgumentException("Batch result failed.");
+                string file=SafeName(Convert.ToString(r["file"])),path=Path.Combine(root,file),sha=Convert.ToString(r["sha256"]);
+                if(!File.Exists(path)||OutputData.HashFile(path)!=sha||hashes.ContainsKey(path))throw new ArgumentException("Batch output changed.");
+                hashes.Add(path,sha);
+            }
+            return hashes;
+        }
         static Draft CreateDraft(Args a) {
             string input=a.Get("--input"),text=a.Get("--text"),file=a.Get("--text-file"),htmlFile=a.Get("--html-file");
             if(new[]{input,text,file,htmlFile}.Count(x=>x!=null)!=1)throw new ArgumentException("Choose exactly one --input, --text, --text-file or --html-file.");
             bool rich=htmlFile!=null||input!=null&&a.Get("--body")=="html"; if(a.Has("--body")&&a.Get("--body")!=(rich?"html":"text"))throw new ArgumentException("Body mode does not match the input.");
             if(a.Has("--fallback-text-file")&&!rich)throw new ArgumentException("Fallback text requires HTML input.");
-            Dataset data=input==null?null:OutputData.Load(input);
+            Dataset data=input==null?null:OutputData.Load(input);string contentId=data==null?null:OutputData.ContentId(data);var proof=BatchProof(a.Get("--manifest"),input,data);
             string subject=a.Get("--subject")??(data==null?"XLedger message":"XLedger "+data.range.from+" to "+data.range.to);
             string html=null; string body;
             if(rich){html=htmlFile==null?DatasetHtml(data):ReadBody(htmlFile);string derived=SafeHtml(html);body=a.Has("--fallback-text-file")?ReadBody(a.Required("--fallback-text-file")):derived;}
             else body=data==null?(file==null?text:ReadBody(file)):OutputData.Summary(data);
+            string bodyKind=rich?"html":"summary";if(a.Has("--body-file")){if(data==null||rich)throw new ArgumentException("Verified text body requires Dataset and manifest.");string bodyFile=Path.GetFullPath(a.Get("--body-file"));if(!proof.ContainsKey(bodyFile)||proof[bodyFile]!=OutputData.HashFile(bodyFile))throw new ArgumentException("Body file is not verified by manifest.");body=ReadBody(bodyFile);bodyKind=Path.GetFileName(bodyFile);}
             if(data!=null&&!data.complete)body="Coverage: PARTIAL / INCOMPLETE\r\n"+body;
             var list=new List<FrozenAttachment>();long sum=0;
             foreach(string path in a.Many("--attach")){
                 string name=SafeName(Path.GetFileName(path));byte[] bytes=BytesSmall(path,MaxAttachment);
                 sum+=bytes.Length;if(sum>MaxAttachment)throw new ArgumentException("Attachments exceed 8 MiB total.");
-                list.Add(new FrozenAttachment{name=name,bytes_base64=Convert.ToBase64String(bytes),sha256=Sha(bytes)});
+                string contentHash=Sha(bytes),business=null;
+                if(data!=null&&proof.ContainsKey(Path.GetFullPath(path))){var p=proof[Path.GetFullPath(path)];if(p!=contentHash)throw new ArgumentException("Generated attachment digest mismatch.");business=OutputData.HashText(contentId+"|"+name);}
+                else if(data!=null&&path.EndsWith(".json",StringComparison.OrdinalIgnoreCase)){try{var d2=OutputData.Load(path);if(OutputData.ContentId(d2)==contentId)business=OutputData.HashText(contentId+"|"+name);}catch{}}
+                list.Add(new FrozenAttachment{name=name,bytes_base64=Convert.ToBase64String(bytes),sha256=contentHash,business_sha256=business});
             }
-            var d=new Draft{schema_version=Schema,subject=subject,body=body,html_body=html,dataset_id=data==null?null:data.dataset_id,from_date=data==null?null:data.range.from,to_date=data==null?null:data.range.to,complete=data==null?(bool?)null:data.complete,attachments=list.ToArray()};
-            ValidateDraft(d);return d;
+            var d=new Draft{schema_version=Schema,subject=subject,body=body,html_body=html,dataset_id=data==null?null:data.dataset_id,dataset_content_id=contentId,body_kind=bodyKind,from_date=data==null?null:data.range.from,to_date=data==null?null:data.range.to,complete=data==null?(bool?)null:data.complete,attachments=list.ToArray()};
+            ValidateDraft(d);d.freeze_sha256=DraftDigest(d);return d;
         }
         static int DraftCommand(Args a){
-            a.Only("--input","--text","--text-file","--html-file","--fallback-text-file","--subject","--body","--attach","--out");
+            a.Only("--input","--text","--text-file","--html-file","--fallback-text-file","--subject","--body","--attach","--out","--manifest","--body-file");
             string path=Path.GetFullPath(a.Required("--out"));
             Draft d=CreateDraft(a);
             if(path.EndsWith(".eml",StringComparison.OrdinalIgnoreCase)){
@@ -248,9 +269,13 @@ namespace XLedger.Mail {
             var canonical=new{mode=p.mode,endpoint=p.mode=="pickup"?p.pickup_directory:p.host.ToLowerInvariant()+":"+p.port.ToString(CultureInfo.InvariantCulture),from=p.from.ToLowerInvariant(),to=p.to.Select(x=>x.ToLowerInvariant()).ToArray(),subject=d.subject,body=d.body,html_body=d.html_body,from_date=d.from_date,to_date=d.to_date,complete=d.complete,attachments=d.attachments.Select(x=>new{x.name,x.sha256}).ToArray()};
             return Sha(Utf8.GetBytes(JsonSerializer().Serialize(canonical)));
         }
+        static string LegacyKey(Draft d,Profile p){
+            var canonical=new{mode=p.mode,endpoint=p.mode=="pickup"?p.pickup_directory:p.host.ToLowerInvariant()+":"+p.port.ToString(CultureInfo.InvariantCulture),from=p.from.ToLowerInvariant(),to=p.to.Select(x=>x.ToLowerInvariant()).ToArray(),subject=d.subject,body=d.body,from_date=d.from_date,to_date=d.to_date,complete=d.complete,attachments=d.attachments.Select(x=>new{x.name,x.sha256}).ToArray()};
+            return Sha(Utf8.GetBytes(JsonSerializer().Serialize(canonical)));
+        }
         static int Send(Args a){
-            a.Only("--draft","--profile","--account","--to","--confirm","--allow-partial","--input","--text","--text-file","--html-file","--fallback-text-file","--subject","--body","--attach");
-            if(a.Has("--draft")&&new[]{"--input","--text","--text-file","--html-file","--fallback-text-file","--subject","--body","--attach"}.Any(a.Has))throw new ArgumentException("Draft and direct content options cannot be combined.");
+            a.Only("--draft","--profile","--account","--to","--confirm","--allow-partial","--input","--text","--text-file","--html-file","--fallback-text-file","--subject","--body","--attach","--manifest","--job-key","--body-file");
+            if(a.Has("--draft")&&new[]{"--input","--text","--text-file","--html-file","--fallback-text-file","--subject","--body","--attach","--manifest","--body-file"}.Any(a.Has))throw new ArgumentException("Draft and direct content options cannot be combined.");
             Draft d=a.Has("--draft")?LoadDraft(a.Required("--draft")):CreateDraft(a);
             Profile p=ResolveProfile(a,true);
             if(d.complete==false&&!a.Has("--allow-partial"))throw new ArgumentException("Incomplete dataset: explicitly select --allow-partial to send.");
@@ -262,13 +287,13 @@ namespace XLedger.Mail {
                 Console.Write("Type SEND to authorize this message: ");
                 if(Console.ReadLine()!="SEND")throw new ArgumentException("Send cancelled.");
             }
-            string key=Key(d,p);
+            string previousKey=Key(d,p);string oldKey=d.html_body==null?LegacyKey(d,p):previousKey;string job=a.Get("--job-key");if(job!=null){SingleLine(job,"job key",128);if(a.Has("--draft")||d.dataset_content_id==null||d.attachments.Any(x=>x.business_sha256==null))throw new ArgumentException("Automated delivery requires a verified Dataset and verified generated attachments.");}string key=d.dataset_content_id==null?previousKey:Sha(Utf8.GetBytes(JsonSerializer().Serialize(new{version=2,job,p.mode,endpoint=p.mode=="pickup"?p.pickup_directory:p.host+":"+p.port,from=p.from.ToLowerInvariant(),to=p.to.Select(x=>x.ToLowerInvariant()).ToArray(),content=d.dataset_content_id,d.subject,d.body_kind,html=d.html_body!=null,attachments=d.attachments.Select(x=>new{x.name,hash=x.business_sha256??x.sha256}).ToArray()})));
             // Definite configuration/auth/TLS failure occurs before pending is created.
             IMailProvider provider=Provider(p);
             Directory.CreateDirectory(p.state_directory);
             string marker=Path.Combine(p.state_directory,key+".pending"),done=Path.Combine(p.state_directory,key+".sent");
-            if(File.Exists(done)){Console.WriteLine(OutputData.Json(new{status="duplicate",delivery_id=key}));return 0;}
-            if(File.Exists(marker)){Console.Error.WriteLine(OutputData.Json(new{status="uncertain_or_in_progress",delivery_id=key}));return 3;}
+            if(new[]{key,previousKey,oldKey}.Distinct().Any(k=>File.Exists(Path.Combine(p.state_directory,k+".sent")))){Console.WriteLine(OutputData.Json(new{status="duplicate",delivery_id=key}));return 0;}
+            if(new[]{key,previousKey,oldKey}.Distinct().Any(k=>File.Exists(Path.Combine(p.state_directory,k+".pending")))){Console.Error.WriteLine(OutputData.Json(new{status="uncertain_or_in_progress",delivery_id=key}));return 3;}
             try {
                 provider.Authenticate(p);
                 try {
@@ -276,8 +301,8 @@ namespace XLedger.Mail {
                         byte[] b=Utf8.GetBytes(DateTime.UtcNow.ToString("o",CultureInfo.InvariantCulture));f.Write(b,0,b.Length);f.Flush(true);
                     }
                 } catch(IOException) {
-                    if(File.Exists(done)){Console.WriteLine(OutputData.Json(new{status="duplicate",delivery_id=key}));return 0;}
-                    if(File.Exists(marker)){Console.Error.WriteLine(OutputData.Json(new{status="uncertain_or_in_progress",delivery_id=key}));return 3;}
+                    if(new[]{key,previousKey,oldKey}.Distinct().Any(k=>File.Exists(Path.Combine(p.state_directory,k+".sent")))){Console.WriteLine(OutputData.Json(new{status="duplicate",delivery_id=key}));return 0;}
+                    if(new[]{key,previousKey,oldKey}.Distinct().Any(k=>File.Exists(Path.Combine(p.state_directory,k+".pending")))){Console.Error.WriteLine(OutputData.Json(new{status="uncertain_or_in_progress",delivery_id=key}));return 3;}
                     throw;
                 }
                 if(File.Exists(done)){File.Delete(marker);Console.WriteLine(OutputData.Json(new{status="duplicate",delivery_id=key}));return 0;}
@@ -286,7 +311,7 @@ namespace XLedger.Mail {
                     File.Move(marker,done);
                     Console.WriteLine(OutputData.Json(new{status=p.mode=="pickup"?"picked_up":"sent",delivery_id=key}));return 0;
                 }catch{
-                    Console.Error.WriteLine(OutputData.Json(new{status="uncertain",delivery_id=key,reason="Delivery did not return a confirmed result; inspect transport and receipt before manual recovery."}));return 3;
+                    if(p.mode=="pickup"&&!File.Exists(Path.Combine(p.pickup_directory,key+".eml"))){File.Delete(marker);Console.Error.WriteLine(OutputData.Json(new{status="failed_local",delivery_id=key,reason="No pickup file was created; retry is safe."}));return 2;}Console.Error.WriteLine(OutputData.Json(new{status="uncertain",delivery_id=key,reason="Delivery did not return a confirmed result; inspect transport and receipt before manual recovery."}));return 3;
                 }
             }finally{provider.Dispose();}
         }

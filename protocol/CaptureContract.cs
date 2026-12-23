@@ -15,8 +15,9 @@ internal static partial class Program {
         public Dictionary<string,decimal[]> Totals=new Dictionary<string,decimal[]>();
         public HashSet<string> Verified=new HashSet<string>(),Partial=new HashSet<string>(),Unknown=new HashSet<string>();
         public string Reason="",Provider,Source,Run,Mode,From,To,Currency,Status,Timezone,Started,Finished,Hash;
-        public int Count,Loaded;
+        public int Count,Loaded,Version=1; public string Semantics="snapshot",Ordering="unknown",Metadata="{}"; public List<Observation> Observations=new List<Observation>();
     }
+    sealed class Observation {public int Ordinal;public string Day,Json;public Row Row;}
     static void Assert(bool ok,string name){if(!ok)throw new InvalidOperationException("Assertion: "+name);}
     static string Csv(string s,bool text){s=s??"";if(text&&s.Length>0&&"=+-@\t\r".IndexOf(s[0])>=0)s="'"+s;return "\""+s.Replace("\"","\"\"")+"\"";}
     static void LimitResult(RangeResult r,int cap){
@@ -51,7 +52,7 @@ internal static partial class Program {
     }
     static RangeResult ParseCapture(string json){
         Need(json!=null&&json.Length>0&&json.Length<=32*1024*1024,"size");
-        var d=Obj(Serializer.DeserializeObject(json),"root");
+        XLedger.Output.OutputData.RejectDuplicateKeys(json);var d=Obj(Serializer.DeserializeObject(json),"root");if(d.ContainsKey("schema_version") && d["schema_version"] is int && (int)d["schema_version"]==2)return ParseV2(d);
         Keys(d,"schema_version provider source_id run_id started_at finished_at timezone currency request observed status stop_reason source_end_confirmed coverage daily_totals rows","quiet foreground_unchanged");
         Need(Integer(d,"schema_version",1,1)==1,"version");
         var r=new RangeResult{Provider=Label(Str(d,"provider")),Source=Label(Str(d,"source_id")),Run=Label(Str(d,"run_id")),Started=Str(d,"started_at"),Finished=Str(d,"finished_at"),Timezone=Str(d,"timezone"),Currency=Str(d,"currency",3,true),Reason=Str(d,"stop_reason",1024),Status=Str(d,"status"),EndConfirmed=Bool(d,"source_end_confirmed")};
@@ -74,6 +75,7 @@ internal static partial class Program {
         Need(!r.Verified.Overlaps(r.Partial)&&!r.Verified.Overlaps(r.Unknown)&&!r.Partial.Overlaps(r.Unknown),"coverage disjoint");
         if(r.Mode=="date"){int days=(ParseDay(r.To)-ParseDay(r.From)).Days+1;Need(days==r.Verified.Count+r.Partial.Count+r.Unknown.Count,"range coverage must be exhaustive");}
         Need(!r.Complete||r.Partial.Count==0&&r.Unknown.Count==0&&(r.Mode=="date"||r.EndConfirmed),"complete coverage");
+        Need(!r.Complete||r.Verified.Count>0,"complete capture requires verified coverage evidence");
         Need(!(r.Status=="waiting"||r.Status=="failed")||returned==0&&r.Verified.Count==0&&r.Partial.Count==0,"failed capture must not contain eligible records");
         Need(r.Loaded>0||r.Verified.Count==0,"no observed evidence");
         foreach(string day in r.Verified)Need(oldest!=null&&String.CompareOrdinal(day,oldest)>=0,"verified date outside observed history");
@@ -92,7 +94,7 @@ internal static partial class Program {
             Need(ValidTime(row.Time)&&!String.IsNullOrWhiteSpace(row.Merchant)&&!String.IsNullOrWhiteSpace(row.AmountText),"row fields");
             Need(row.Currency==r.Currency,"one currency per source account");Need(new[]{"income","expense","transfer","unknown"}.Contains(row.ExplicitDirection),"direction");
             Need(row.ExplicitDirection!="expense"||row.Amount<=0,"expense sign");Need(row.ExplicitDirection!="income"||row.Amount>=0,"income sign");
-            Need(Integer(t,"source_ordinal",1,100000)==++n,"ordinal");
+            Need(Integer(t,"source_ordinal",1,100000)==++n,"ordinal");row.OriginalOrdinal=n;r.Observations.Add(new Observation{Ordinal=n,Day=row.Date,Json=J(t),Row=row});
             Need(oldest!=null&&String.CompareOrdinal(row.Date,oldest)>=0&&String.CompareOrdinal(row.Date,newest)<=0&&(prev==null||String.CompareOrdinal(row.Date,prev)<=0),"row date order");
             Need(r.Verified.Contains(row.Date)||r.Partial.Contains(row.Date),"row coverage");prev=row.Date;r.Rows.Add(row);
         }
@@ -108,28 +110,43 @@ internal static partial class Program {
     }
     static int Persist(RangeResult r,string path){
         string source=r.Provider+":"+r.Source, run=Hash(source+"\n"+r.Run);
-        if(r.Status=="waiting"||r.Status=="failed"){Console.WriteLine(J(new{status=r.Status,run_id=r.Run,stop_reason=r.Reason}));return 2;}
+        bool failed=r.Status=="waiting"||r.Status=="failed";
         Directory.CreateDirectory(Path.GetDirectoryName(path));
         using(var syncLock=new FileStream(path+".sync.lock",FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None))
         using(var d=new Db(path,true)){
             Schema(d);d.Run("BEGIN IMMEDIATE");
             try{
                 var prior=d.Run("SELECT payload_hash,status FROM capture_receipts WHERE run_id=?",run);
-                if(prior.Count>0){Need(TextVal(prior[0],"payload_hash")==r.Hash,"run ID reused with different payload");d.Run("COMMIT");string previous=TextVal(prior[0],"status");Console.WriteLine(J(new{status=previous,duplicate_run=true,added_rows=0,run_id=r.Run}));return previous=="complete"?0:3;}
+                if(prior.Count>0){Need(TextVal(prior[0],"payload_hash")==r.Hash,"run ID reused with different payload");d.Run("COMMIT");string previous=TextVal(prior[0],"status");Console.WriteLine(J(new{status=previous,duplicate_run=true,added_rows=0,run_id=r.Run}));return previous=="complete"?0:previous=="waiting"||previous=="failed"?2:3;}
                 var known=d.Run("SELECT DISTINCT currency,timezone FROM capture_receipts WHERE source_id=?",source);
-                Need(known.All(x=>TextVal(x,"currency")==r.Currency&&TextVal(x,"timezone")==r.Timezone),"source currency/timezone changed");
+                Need(known.All(x=>(TextVal(x,"currency")==r.Currency||TextVal(x,"currency")==null||r.Currency==null)&&(TextVal(x,"timezone")==r.Timezone||TextVal(x,"timezone")=="unknown"||r.Timezone=="unknown")),"source currency/timezone changed");
+                if(r.Version==2){var current=OptStr(Obj(Serializer.DeserializeObject(r.Metadata),"metadata"),"account_fingerprint");foreach(var x in d.Run("SELECT cd.metadata_json FROM capture_details cd JOIN sync_runs sr ON sr.run_id=cd.run_id WHERE sr.source_id=?",source)){var stored=OptStr(Obj(Serializer.DeserializeObject(TextVal(x,"metadata_json")),"metadata"),"account_fingerprint");Need(stored==null||current==stored,"source account identity changed or missing");}}
                 // Reject stable identifiers moving between dates instead of silently duplicating them.
                 foreach(var row in r.Rows.Where(x=>x.ProviderId!=null)){
-                    Need(d.Count("SELECT count(*) AS n FROM transactions t JOIN daily_snapshots s ON s.snapshot_id=t.snapshot_id WHERE s.source_id=? AND s.is_current=1 AND t.provider_transaction_id=? AND t.date<>?",source,row.ProviderId,row.Date)==0,"transaction ID moved to another day");
+                    if(d.Count("SELECT count(*) AS n FROM transactions t JOIN daily_snapshots s ON s.snapshot_id=t.snapshot_id WHERE s.source_id=? AND s.is_current=1 AND t.provider_transaction_id=? AND t.date<>?",source,row.ProviderId,row.Date)>0){r.Verified.Remove(row.Date);r.Partial.Add(row.Date);r.Totals.Remove(row.Date);r.Complete=false;}
                 }
                 StartRun(d,run,source,r.Mode,r.From,r.To,r.Count);
-                var stat=Apply(d,run,source,r,r.From,r.To,r.Currency);
-                string status=r.Complete&&stat.partial_days==0&&stat.conflict_days==0?"complete":"partial";
+                d.Run("INSERT INTO capture_details VALUES(?,?,?,?)",run,r.Semantics,r.Ordering,r.Metadata);
+                foreach(var o in r.Observations){string oid=Hash(run+":"+o.Ordinal);if(o.Row!=null)o.Row.ObservationId=oid;d.Run("INSERT INTO observations VALUES(?,?,?,?,?,?,?)",source,run,o.Ordinal,oid,o.Day,o.Json,"pending");}
+                // Stable source-ID events are individually known even when date-range coverage is not proven.
+                // They remain separately queryable, never counted as a verified daily snapshot.
+                ResolveUndatedByID(d,r,run,source);var stat=Apply(d,run,source,r,r.From,r.To,r.Currency);
+                if(r.Semantics=="delta")foreach(var o in r.Observations.Where(x=>x.Row!=null&&x.Row.ProviderId!=null)){
+                    var row=o.Row;var old=d.Run("SELECT fingerprint FROM event_records WHERE source_id=? AND provider_id=?",source,row.ProviderId);
+                    string fp=Finger(row),oid=Hash(run+":"+o.Ordinal);
+                    var canonical=d.Run("SELECT row_fingerprint FROM transactions t JOIN daily_snapshots s ON s.snapshot_id=t.snapshot_id WHERE s.source_id=? AND s.is_current=1 AND t.provider_transaction_id=?",source,row.ProviderId);
+                    if(canonical.Count==1&&TextVal(canonical[0],"row_fingerprint")==fp)d.Run("UPDATE observations SET state='resolved' WHERE observation_id=?",oid);
+                    else if(canonical.Count==0&&(old.Count==0||TextVal(old[0],"fingerprint")==fp)){
+                        d.Run("INSERT OR IGNORE INTO event_records VALUES(?,?,?,?,?)",source,row.ProviderId,row.Date,fp,oid);d.Run("UPDATE observations SET state='confirmed_event' WHERE observation_id=?",oid);
+                    }
+                }
+                string status=failed?r.Status:r.Complete&&stat.partial_days==0&&stat.conflict_days==0?"complete":"partial";
+                foreach(var o in r.Observations.Where(x=>x.Row!=null&&x.Day!=null&&r.Verified.Contains(x.Day))){if(d.Count("SELECT count(*) AS n FROM staged_snapshots WHERE run_id=? AND day=? AND state IN('partial','conflict')",run,o.Day)==0)d.Run("UPDATE observations SET state='verified' WHERE source_id=? AND run_id=? AND ordinal=?",source,run,o.Ordinal);}
                 EndRun(d,run,status,r.Reason,r,stat.verified_days);
                 d.Run("UPDATE sync_runs SET started_at=?,finished_at=?,observed_count=? WHERE run_id=?",r.Started,r.Finished,r.Loaded,run);
-                d.Run("INSERT INTO capture_receipts VALUES(?,?,?,?,?,?,?,?)",run,source,1,r.Run,r.Hash,r.Currency,status,r.Timezone);
+                d.Run("INSERT INTO capture_receipts VALUES(?,?,?,?,?,?,?,?)",run,source,r.Version,r.Run,r.Hash,r.Currency,status,r.Timezone);
                 d.Run("COMMIT");
-                Console.WriteLine(J(new{status,source,run_id=r.Run,stop_reason=r.Reason,stats=stat,unknown_days=r.Unknown.Count}));return status=="complete"?0:3;
+                Console.WriteLine(J(new{status,source,run_id=r.Run,stop_reason=r.Reason,stats=stat,unknown_days=r.Unknown.Count}));return status=="complete"?0:failed?2:3;
             }catch{d.Run("ROLLBACK");throw;}
         }
     }
@@ -168,16 +185,25 @@ internal static partial class Program {
     static void ProtocolTests(){
         string good=J(new{schema_version=1,provider="synthetic",source_id="wallet",run_id="test-1",started_at="2026-01-01T00:00:00Z",finished_at="2026-01-01T00:00:01Z",timezone="UTC",currency="USD",request=new{mode="date",from="2026-01-01",to="2026-01-01",count=(int?)null},observed=new{oldest="2026-01-01",newest="2026-01-01",loaded_count=2,returned_count=2},status="complete",stop_reason="fixture",source_end_confirmed=false,coverage=new{verified_days=new[]{"2026-01-01"},partial_days=new string[0],unknown_days=new string[0]},daily_totals=new[]{new{date="2026-01-01",currency="USD",income_minor=0,expense_minor=240,evidence="synthetic totals"}},rows=Enumerable.Range(1,2).Select(i=>new{provider_transaction_id=(string)null,date="2026-01-01",time=(string)null,merchant="Sample",category=(string)null,amount_minor=-120,amount_text="1.20",direction="expense",currency="USD",source_ordinal=i}).ToArray()});
         var r=ParseCapture(good);Assert(r.Rows.Count==2&&r.Verified.Count==1&&r.Currency=="USD","protocol fixture");
-        foreach(var bad in new[]{good.Replace("\"schema_version\":1","\"schema_version\":2"),good.Replace("\"expense_minor\":240","\"expense_minor\":241"),good.Replace("\"returned_count\":2","\"returned_count\":1"),good.Replace("\"source_ordinal\":2","\"source_ordinal\":1"),good.Replace("\"amount_minor\":-120","\"amount_minor\":-120.5"),good.Replace("\"direction\":\"expense\"","\"direction\":\"income\""),good.Substring(0,good.Length-4)}){
+        var emptyAll=Obj(Serializer.DeserializeObject(good),"test");emptyAll["request"]=new{mode="all",from=(string)null,to="2026-01-01",count=(int?)null};
+        emptyAll["source_end_confirmed"]=true;emptyAll["observed"]=new{oldest="2026-01-01",newest="2026-01-01",loaded_count=2,returned_count=0};
+        emptyAll["coverage"]=new{verified_days=new string[0],partial_days=new string[0],unknown_days=new string[0]};emptyAll["daily_totals"]=new object[0];emptyAll["rows"]=new object[0];
+        bool rejectedAll=false;try{ParseCapture(J(emptyAll));}catch(ArgumentException){rejectedAll=true;}Assert(rejectedAll,"all cannot claim completeness without coverage evidence");
+        foreach(var bad in new[]{good.Replace("\"schema_version\":1","\"schema_version\":999"),good.Replace("\"expense_minor\":240","\"expense_minor\":241"),good.Replace("\"returned_count\":2","\"returned_count\":1"),good.Replace("\"source_ordinal\":2","\"source_ordinal\":1"),good.Replace("\"amount_minor\":-120","\"amount_minor\":-120.5"),good.Replace("\"direction\":\"expense\"","\"direction\":\"income\""),good.Substring(0,good.Length-4)}){
             bool rejected=false;try{ParseCapture(bad);}catch{rejected=true;}Assert(rejected,"reject malformed capture");
         }
+        var v2=J(new{schema_version=2,provider="csv",source_id="sample",run_id="v2-fixture",started_at="2026-01-01T00:00:00Z",finished_at="2026-01-01T00:00:01Z",timezone="UTC",currency="USD",status="complete",semantics="snapshot",ordering="unordered",source_end_confirmed=true,request=new{mode="date",from="2026-01-01",to="2026-01-01"},coverage=new{verified_days=new[]{"2026-01-01"}},coverage_evidence=new[]{new{date="2026-01-01",kind="complete_export",record_count=1,evidence="synthetic complete file with declared row count"}},rows=new[]{new{source_ordinal=9,date="2026-01-01",merchant=(string)null,amount_minor=-100,direction="expense",field_status=new{merchant="unsupported"}}}});
+        var v2r=ParseCapture(v2);Assert(v2r.Version==2&&v2r.Complete&&v2r.Rows.Count==1&&v2r.Rows[0].Merchant==null&&v2r.Observations[0].Ordinal==9,"v2 minimal collector and raw ordinal");
+        var unknownJson=J(new{schema_version=2,provider="csv",source_id="other",run_id="unknown-year",started_at="2026-01-01T00:00:00Z",finished_at="2026-01-01T00:00:01Z",timezone="UTC",currency="USD",status="partial",rows=new[]{new{source_ordinal=1,date=(string)null,raw_date="11月15日",month=11,day=15,date_precision="month_day",amount_minor=-50,direction="expense",field_status=new{year="unsupported"}}}});
+        var unknown=ParseCapture(unknownJson);Assert(!unknown.Complete&&unknown.Rows.Count==0&&unknown.Observations.Count==1&&unknown.Observations[0].Day==null,"unknown date retained unassigned");
         string folder=Path.Combine(Path.GetTempPath(),"xledger-protocol-"+Id());Directory.CreateDirectory(folder);string path=Path.Combine(folder,"test.sqlite");
         Assert(Persist(r,path)==0,"independent ingest");Assert(Persist(r,path)==0,"repeat capture");
         Assert(Persist(ParseCapture(good.Replace("\"provider\":\"synthetic\"","\"provider\":\"second\"").Replace("\"USD\"","\"CNY\"")),path)==0,"second provider");
         bool conflict=false;try{Persist(ParseCapture(good.Replace("\"merchant\":\"Sample\"","\"merchant\":\"Changed\"")),path);}catch(ArgumentException){conflict=true;}Assert(conflict,"same ID changed payload");
-        using(var d=new Db(path,false)){Assert(QueryRows(d,"synthetic:wallet","2026-01-01","2026-01-01",null).Count==2,"duplicate multiplicity");Assert(QueryRows(d,"second:wallet","2026-01-01","2026-01-01",null).Count==2,"namespace isolation");Assert(d.Count("SELECT count(*) AS n FROM capture_receipts")==2,"receipt count");}
+        Assert(Persist(v2r,path)==0,"v2 independent ingestion");Assert(Persist(unknown,path)==3,"undated observation stored pending");using(var d=new Db(path,false)){Assert(d.Count("SELECT count(*) AS n FROM observations WHERE source_id='csv:other' AND day IS NULL AND state='pending'")==1,"unassigned row survives");Assert(QueryRows(d,"csv:sample","2026-01-01","2026-01-01",null).Count==1,"optional merchant does not discard row");}
+        using(var d=new Db(path,false)){Assert(QueryRows(d,"synthetic:wallet","2026-01-01","2026-01-01",null).Count==2,"duplicate multiplicity");Assert(QueryRows(d,"second:wallet","2026-01-01","2026-01-01",null).Count==2,"namespace isolation");Assert(d.Count("SELECT count(*) AS n FROM capture_receipts")==4,"receipt count");}
         foreach(var f in new[]{path,path+"-wal",path+"-shm",path+".sync.lock"})if(File.Exists(f))File.Delete(f);
-        Directory.Delete(folder,false);Console.WriteLine("PASS: 15 protocol assertions (synthetic, isolated providers)");
+        Directory.Delete(folder,false);Console.WriteLine("PASS: 22 protocol assertions (synthetic, isolated providers)");
     }
 }
 }

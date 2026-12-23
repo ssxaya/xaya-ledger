@@ -16,8 +16,15 @@ namespace XLedger.Mail {
             void Authenticate(Profile p);
             void Send(Draft d,Profile p,string key);
         }
+        static void ProbePickup(string path){
+            path=Path.GetFullPath(path);if(File.Exists(path))throw new ArgumentException("Pickup target is a file, not a directory.");
+            string parent=path;
+            while(!Directory.Exists(parent)){if(File.Exists(parent))throw new ArgumentException("Pickup parent is not a directory.");parent=Path.GetDirectoryName(parent);if(String.IsNullOrEmpty(parent))throw new ArgumentException("Invalid pickup directory.");}
+            string probe=Path.Combine(parent,".xledger-probe-"+Guid.NewGuid().ToString("N"));
+            try{using(var f=new FileStream(probe,FileMode.CreateNew,FileAccess.Write,FileShare.None)){f.WriteByte(0);f.Flush(true);}}catch(IOException){throw new ArgumentException("Pickup destination is not writable.");}catch(UnauthorizedAccessException){throw new ArgumentException("Pickup destination is not writable.");}finally{if(File.Exists(probe))File.Delete(probe);}
+        }
         sealed class PickupProvider:IMailProvider {
-            public void Authenticate(Profile p) { /* no network */ }
+            public void Authenticate(Profile p) { ProbePickup(p.pickup_directory); }
             public void Send(Draft d,Profile p,string key){
                 Directory.CreateDirectory(p.pickup_directory);
                 byte[] mime=Mime(d,p);
@@ -52,7 +59,7 @@ namespace XLedger.Mail {
                         client.Authenticate(p.username,password);
                     }
                     if(p.account!=null)RecordStatus(p.account,"verified");
-                }catch(ArgumentException){if(p.account!=null&&p.account.status!="reauthorize")RecordStatus(p.account,"failed");throw;}
+                }catch(ArgumentException){if(p.account!=null&&!new[]{"reauthorize","transient","config_error"}.Contains(p.account.status))RecordStatus(p.account,"failed");throw;}
                 catch(MailKit.Security.AuthenticationException){if(p.account!=null)RecordStatus(p.account,p.auth=="oauth2"?"reauthorize":"failed");throw new ArgumentException("SMTP authentication failed. Verify authorization or reauthorize the account.");}
                 catch(MailKit.Security.SslHandshakeException){if(p.account!=null)RecordStatus(p.account,"failed");throw new ArgumentException("SMTP TLS handshake/certificate validation failed.");}
                 catch{if(p.account!=null)RecordStatus(p.account,"failed");throw new ArgumentException("SMTP connection or authentication could not be verified.");}
@@ -62,7 +69,9 @@ namespace XLedger.Mail {
                     MimeMessage message=MimeMessage.Load(input);
                     // MailKit SMTP handles escaping, MIME, SMTPUTF8, and protocol state.
                     // Envelope is taken from the explicit authorized profile, not message data.
-                    var result=client.Send(new MailKit.Net.Smtp.SmtpSendRequest(message,MailboxAddress.Parse(p.from),p.to.Select(MailboxAddress.Parse))); if(result.RejectedRecipients.Count!=0||result.AcceptedRecipients.Count!=p.to.Length)throw new IOException("Not all requested recipients were accepted.");
+                    var result=client.Send(new MailKit.Net.Smtp.SmtpSendRequest(message,MailboxAddress.Parse(p.from),p.to.Select(MailboxAddress.Parse)));
+                    OutputData.WriteText(Path.Combine(p.state_directory,key+".receipt.json"),OutputData.Json(new{message_id=message.MessageId,stage="smtp_response",accepted=result.AcceptedRecipients.Select(x=>x.Address).ToArray(),rejected=result.RejectedRecipients.Select(x=>x.Address).ToArray(),recorded_at=DateTimeOffset.UtcNow.ToString("o")}));
+                    if(result.RejectedRecipients.Count!=0||result.AcceptedRecipients.Count!=p.to.Length)throw new IOException("Not all requested recipients were accepted.");
                 }
             }
             public void Dispose(){

@@ -80,7 +80,7 @@ namespace XLedger.Mail {
                 bool failed=false;
                 using(var p=Provider(profile)){
                     try{p.Authenticate(profile);if(reject||!trust)throw new InvalidOperationException("TLS/auth unexpectedly accepted.");
-                        var draft=new Draft{schema_version=1,subject="Synthetic SMTP path",body="fixture-only",attachments=new FrozenAttachment[0]};p.Send(draft,profile,"fixture");
+                        var draft=new Draft{schema_version=1,subject="Synthetic SMTP path",body="fixture-only",attachments=new FrozenAttachment[0]};p.Send(draft,profile,"fixture-"+Guid.NewGuid().ToString("N"));
                     }catch(ArgumentException e){failed=true;Console.WriteLine("Fixture exception: "+e.Message);}
                 }
                 mock.Dispose();
@@ -98,8 +98,8 @@ namespace XLedger.Mail {
             Check(a.protected_secret!=null&&!a.protected_secret.Contains("synthetic-secret"),"DPAPI plaintext leak");
             Check(Unprotect(a).password=="synthetic-secret","DPAPI roundtrip mismatch");
             a.host="changed.example.invalid";bool failed=false;try{Unprotect(a);}catch(ArgumentException){failed=true;}Check(failed,"DPAPI host binding failed"); a.host="localhost";a.alias="changed";failed=false;try{Unprotect(a);}catch(ArgumentException e){failed=true;Console.WriteLine("Fixture exception: "+e.Message);}Check(failed,"DPAPI alias binding failed");
-            var expired=new MailAccount{alias="expired",provider="outlook",email="expired@example.invalid",host="smtp-mail.outlook.com",auth="oauth2",status="configured"};
-            Protect(expired,new SecretBox{access_token="synthetic-token",expires_at="2000-01-01T00:00:00Z"});failed=false;
+            var expired=new MailAccount{alias="expired",provider="outlook",email="expired@example.invalid",username="expired@example.invalid",host="smtp-mail.outlook.com",port=587,tls="starttls",tenant="consumers",auth="oauth2",status="configured",default_to=new string[0]};
+            Protect(expired,new SecretBox{access_token="synthetic-token",expires_at="2000-01-01T00:00:00Z"});ChangeAccounts(store=>store.accounts.Add(expired));failed=false;
             try{OAuthAccess(expired);}catch(ArgumentException e){failed=true;Console.WriteLine("Fixture exception: "+e.Message);}
             Check(failed&&expired.status=="reauthorize","Expired credential should require reauthorization without network");
             using(var key=RSA.Create()){

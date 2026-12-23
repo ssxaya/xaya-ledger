@@ -1,0 +1,15 @@
+# Capture v2
+
+A collector is a standalone executable with a normal `capture` entry point. The core invokes a trusted executable directly, passes the source account and optional requested range, and reads one JSON envelope from stdout. Progress goes to stderr. Exit 0 means source-reported success, 2 blocked/failed, 3 partial; the core independently evaluates coverage.
+
+Required envelope fields: schema_version (2), provider, source_id, run_id, started_at, finished_at, status and rows. A collector can return a complete file without maintaining internal history. Request and observed ranges, currency/timezone, semantics, ordering, capabilities and evidence are optional declarations; see [schema](capture-v2.schema.json). Explicit source account identity is required for scheduled use. A label supplied by the caller is not proof of the actual source account.
+
+Rows require source_ordinal, strictly increasing within the batch, not necessarily contiguous after filtering. Use null/omission for missing values. field_status distinguishes known, unsupported, unknown, not_applicable and disabled. The actual data type is preserved. A date is complete only if uniquely established; raw_date and optional year/month/day/date_precision/date_evidence preserve partial information. Unknown-date observations remain unassigned. A noncritical missing merchant, category or exact time does not prevent a verified amount/date from being recorded. Integer amounts use currency minor units.
+
+semantics: snapshot / delta / unknown. ordering: stable / unstable / unordered / unknown. A source snapshot must prove its scope; a delta with a stable source ID can be stored as a confirmed event separately, not certified as a complete daily snapshot. Absence from a delta or partial snapshot does not prove deletion.
+
+For verified_days, provide corresponding independent evidence: daily_totals with exact income/expense and source evidence, or coverage_evidence (complete_export/official_count with record_count). Unknown, contradictory or incomplete evidence is downgraded, pending records are retained. An explicit zero-day count or total is distinct from a missing date. If a row lacks an essential field or identity is ambiguous, core retains observations and prevents false coverage.
+
+A range-capable executable can implement --from/--to, --count, --all and --max-read. Only advertise a hard read budget if the source can actually enforce it; max_read and observed.read_controls report the conservative consumption. The core decides the target scope and retry strategy; collectors do not implement init, incremental diff, database writes, seek or a separate retry API. Unknown range capability must not be treated as proof that a requested subset was collected. For a source that can only read all data, explicitly authorize all in the first sync.
+
+Capture v1 remains accepted as input for previously exported files. Existing raw observations and confirmed snapshots are not rewritten without evidence. See [SampleCollector.cs](../tests/fixtures/SampleCollector.cs) for a synthetic standalone example.

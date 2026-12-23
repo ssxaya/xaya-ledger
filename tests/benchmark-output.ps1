@@ -11,10 +11,25 @@ function Run-Bench($exe,$arg,$name){
     $watch=[Diagnostics.Stopwatch]::StartNew()
     # Each native argument is quoted; the fixture paths contain no embedded quotes.
     $cmd=($arg|ForEach-Object {'"'+$_+'"'}) -join ' '
-    $p=Start-Process -FilePath (Join-Path $bin $exe) -ArgumentList $cmd -WindowStyle Hidden -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
-    $peak=0L; while(-not $p.HasExited){try{$p.Refresh();$peak=[Math]::Max($peak,$p.PeakWorkingSet64)}catch{};Start-Sleep -Milliseconds 10};$p.WaitForExit();try{$peak=[Math]::Max($peak,$p.PeakWorkingSet64)}catch{};
+    $psi=New-Object Diagnostics.ProcessStartInfo
+    $psi.FileName=Join-Path $bin $exe
+    $psi.Arguments=$cmd
+    $psi.UseShellExecute=$false
+    $psi.CreateNoWindow=$true
+    $psi.RedirectStandardOutput=$true
+    $psi.RedirectStandardError=$true
+    $psi.StandardOutputEncoding=[Text.Encoding]::UTF8
+    $psi.StandardErrorEncoding=[Text.Encoding]::UTF8
+    $p=[Diagnostics.Process]::Start($psi)
+    $outTask=$p.StandardOutput.ReadToEndAsync()
+    $errTask=$p.StandardError.ReadToEndAsync()
+    $peak=0L;while(-not $p.HasExited){try{$p.Refresh();$peak=[Math]::Max($peak,$p.PeakWorkingSet64)}catch{};Start-Sleep -Milliseconds 10}
+    $p.WaitForExit();$code=$p.ExitCode;try{$peak=[Math]::Max($peak,$p.PeakWorkingSet64)}catch{}
+    [IO.File]::WriteAllText($stdout,$outTask.GetAwaiter().GetResult(),[Text.UTF8Encoding]::new($false))
+    [IO.File]::WriteAllText($stderr,$errTask.GetAwaiter().GetResult(),[Text.UTF8Encoding]::new($false))
+    $p.Dispose()
     $watch.Stop()
-    if($p.ExitCode -ne 0){throw "$name exited $($p.ExitCode)"}
+    if($code -ne 0){throw "$name exited $code"}
     [pscustomobject]@{ms=$watch.ElapsedMilliseconds;peak_bytes=$peak;result=(Get-Content $stdout -Raw -Encoding UTF8|ConvertFrom-Json)}
 }
 foreach($n in $Rows) {

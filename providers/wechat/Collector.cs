@@ -11,7 +11,7 @@ using System.Windows.Automation;
 
 namespace WeChatBookViewer {
     internal sealed class Row {
-        public string Date, Time, Category, Merchant;
+        public string Date, Time, Category, Merchant, RawDate; public int? Month,Day; public int Ordinal;
         public decimal Amount;
         public string AmountText;
     }
@@ -24,44 +24,6 @@ namespace WeChatBookViewer {
         static readonly Regex MoneySigns = new Regex(@"[¥￥,\s]");
         static string Clean(string s) {
             return (s ?? "").Replace("\uFFFC", "").Replace("\u200B", "").Trim();
-        }
-        internal static List<Row> Parse(IEnumerable<string> tokens) {
-            var lines = tokens.Select(Clean).Where(x => x.Length > 0).ToArray();
-            var result = new List<Row>();
-            int year = 0, month = 0;
-            string date = null;
-            for (int i = 0; i < lines.Length; i++) {
-                var ym = YearMonth.Match(lines[i]);
-                if (ym.Success) {
-                    year = int.Parse(ym.Groups[1].Value);
-                    month = int.Parse(ym.Groups[2].Value);
-                    date = null;
-                    continue;
-                }
-                var dm = Day.Match(lines[i]);
-                if (dm.Success) {
-                    int m = int.Parse(dm.Groups[1].Value), d = int.Parse(dm.Groups[2].Value);
-                    date = null;
-                    if (year >= 2000 && year <= 2100 && month >= 1 && month <= 12 && m >= 1 && m <= 12) {
-                        int y = year;
-                        if (month == 1 && m == 12) y--;
-                        else if (month == 12 && m == 1) y++;
-                        if (d >= 1 && d <= DateTime.DaysInMonth(y, m))
-                            date = new DateTime(y, m, d).ToString("yyyy-MM-dd");
-                    }
-                    continue;
-                }
-                if (date == null || i < 1 || i + 2 >= lines.Length || !Time.IsMatch(lines[i])) continue;
-                string cat = lines[i-1], merchant = lines[i+1], amountText = lines[i+2];
-                decimal amount;
-                if (cat == "入" || cat == "出" || cat == "删除" || cat == "修改分类" ||
-                    merchant == "删除" || merchant == "修改分类" || Time.IsMatch(merchant) || Day.IsMatch(merchant) ||
-                    !Money.IsMatch(amountText) || !decimal.TryParse(MoneySigns.Replace(amountText, ""), NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out amount))
-                    continue;
-                result.Add(new Row { Date=date, Time=lines[i], Category=cat, Merchant=merchant, Amount=amount, AmountText=amountText });
-                i += 2;
-            }
-            return result;
         }
         static bool IsOfficialHost(AutomationElement e) {
             try {
@@ -94,7 +56,33 @@ namespace WeChatBookViewer {
             if (pages.Count != 1) throw new InvalidOperationException("无法唯一识别记账本明细页面，请先切换到记账本「明细」页。");
             return pages[0];
         }
+        // With a hard privacy budget, count potential rows conservatively by text controls before reading names.
+        // The ordinary unbounded path continues using UIA cached names.
+        static int RemainingReadControls=-1;static string BoundedDateCutoff;static bool BoundedBoundary;
+        static bool DebitReadControls(int count){
+            if(RemainingReadControls<0)return true;
+            if(count>RemainingReadControls)return false;
+            RemainingReadControls-=count;return true;
+        }
         static string[] GetTextNodes(AutomationElement page) {
+            if(RemainingReadControls>=0){
+                var bounded=page.FindAll(TreeScope.Descendants,new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.Text));
+                if(!DebitReadControls(bounded.Count))throw new InvalidOperationException("硬读取预算不足；未读取此批控件文本。");
+                var values=new List<string>();
+                BoundedBoundary=false;int y=0,m=0;
+                foreach(AutomationElement e in bounded){
+                    string value=Clean(e.Current.Name);if(value.Length==0)continue;
+                    var ym=YearMonth.Match(value);if(ym.Success){y=int.Parse(ym.Groups[1].Value);m=int.Parse(ym.Groups[2].Value);}
+                    var dm=Day.Match(value);values.Add(value);
+                    if(BoundedDateCutoff!=null&&dm.Success){
+                        int mm=int.Parse(dm.Groups[1].Value),dd=int.Parse(dm.Groups[2].Value);
+                        // In the privacy-bounded path do not inspect transaction text after an unresolved/older date header.
+                        if(y<2000||y>2100||mm!=m||mm<1||mm>12||dd<1||dd>DateTime.DaysInMonth(y,mm))break;
+                        if(String.CompareOrdinal(new DateTime(y,mm,dd).ToString("yyyy-MM-dd",CultureInfo.InvariantCulture),BoundedDateCutoff)<0){BoundedBoundary=true;break;}
+                    }
+                }
+                return values.ToArray();
+            }
             var lines = new List<string>();
             var cache=new CacheRequest();
             cache.Add(AutomationElement.NameProperty);
@@ -107,12 +95,6 @@ namespace WeChatBookViewer {
                 }
             }
             return lines.ToArray();
-        }
-        static string[] GetDocumentLines(AutomationElement page) {
-            object p;
-            if (!page.TryGetCurrentPattern(TextPattern.Pattern, out p)) return new string[0];
-            string txt = ((TextPattern)p).DocumentRange.GetText(200000);
-            return txt.Split(new [] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).Select(Clean).ToArray();
         }
         static bool HasLedgerHeader(string[] lines) {
             return lines.Any(l => YearMonth.IsMatch(l)) &&
@@ -135,94 +117,23 @@ namespace WeChatBookViewer {
                 throw new InvalidOperationException("请手动点击微信记账本底部「明细」，然后再运行。");
             ((InvokePattern)p).Invoke();
         }
-        static List<Row> Read(bool allowNavigate) {
-            var window = FindWindow();
-            var page = FindPage(window);
-            var lines = GetTextNodes(page);
-            if (!HasLedgerHeader(lines) && allowNavigate) {
-                if(QuietCapture)throw new InvalidOperationException("未在明细页，延期采集。"); TryOpenDetails(page);
-                for (int i=0;i<15;i++) {
-                    Thread.Sleep(250);
-                    try { page=FindPage(FindWindow()); lines=GetTextNodes(page); if(HasLedgerHeader(lines)) break; }
-                    catch(InvalidOperationException) { if(i==14) throw; }
-                    catch(ElementNotAvailableException) { if(i==14) throw; }
-                }
-            }
-            var rows = HasLedgerHeader(lines) ? Parse(lines) : new List<Row>();
-            if(rows.Count==0) {
-                string[] full = GetDocumentLines(page);
-                if (HasLedgerHeader(full)) rows=Parse(full);
-            }
-            if(rows.Count==0) throw new InvalidOperationException("未取得可验证的账单明细；请打开含交易的「明细」页重试。无法判断是空账单还是识别异常。");
-            return rows;
-        }
         static void Assert(bool b, string name) {
             if(!b) throw new Exception("Test failed: "+name);
         }
         static int SelfTest() {
             string[] lines = new [] {"记账本","全部类型","2026年12月","总支出","¥20.01","总入账","¥0.00","12月22日 昨天","出","1.20","入","0.00","餐饮","08:57","样例商户","-1.20","修改分类","删除","餐饮","08:57","样例商户","-1.20","修改分类","删除","理财","10:43","样例基金","100.00","12月21日 星期一","购物","08:52","样例便利店","-0.01","无效","25:71","错误","-2.00","上滑加载更多","明细","统计","设置"};
-            var rows=Parse(lines);
+            var rows=ParseObserved(lines);
             Assert(rows.Count==4,"row count; duplicates retained");
             Assert(rows[0].Date=="2026-12-22" && rows[0].Amount==-1.20m,"small expense");
             Assert(rows[1].Time=="08:57" && rows[1].Amount==rows[0].Amount,"same-time duplicate preserved");
             Assert(rows[2].Amount==100m && rows[2].AmountText=="100.00","unsigned value remains unsigned");
             Assert(rows[3].Date=="2026-12-21" && rows[3].Amount==-0.01m,"date and cent");
-            Assert(Parse(new[]{"2027年1月","12月31日","购物","23:59","测试","-1.00"})[0].Date=="2026-12-31","year boundary");
-            Assert(Parse(new[]{"2026年2月","2月30日","购物","09:09","测试","-1.00"}).Count==0,"invalid date");
-            Assert(Parse(new[]{"餐饮","10:00","测试","-1.00"}).Count==0,"missing date");
+            Assert(ParseObserved(new[]{"2027年1月","2026年12月","12月31日","购物","23:59","测试","-1.00"})[0].Date=="2026-12-31","year boundary");
+            Assert(ParseObserved(new[]{"2026年2月","2月30日","购物","09:09","测试","-1.00"})[0].Date==null,"invalid date remains unassigned");
+            Assert(ParseObserved(new[]{"餐饮","10:00","测试","-1.00"})[0].Date==null,"missing date remains unassigned");
             Console.WriteLine("PASS: 8 checks (synthetic; no personal data)");
             return 0;
         }
-
-        static int Diagnose() {
-            var page=FindPage(FindWindow());
-            var all=new List<AutomationElement>(); all.Add(page);
-            foreach(AutomationElement e in page.FindAll(TreeScope.Descendants,Condition.TrueCondition)) all.Add(e);
-            foreach(var e in all) {
-                try {
-                    object p;
-                    if(e.TryGetCurrentPattern(ScrollPattern.Pattern,out p)) {
-                        var s=((ScrollPattern)p).Current;
-                        Console.WriteLine("SCROLL type={0} vertical={1} percent={2} size={3}",e.Current.ControlType.ProgrammaticName,s.VerticallyScrollable,s.VerticalScrollPercent,s.VerticalViewSize);
-                    }
-                    string name=Clean(e.Current.Name);
-                    if(YearMonth.IsMatch(name) || name=="上滑加载更多" || name=="明细") {
-                        Console.WriteLine("CONTROL {0} {1} patterns={2} bounds={3}",YearMonth.IsMatch(name)?"YEAR_MONTH":name,e.Current.ControlType.ProgrammaticName,String.Join(",",e.GetSupportedPatterns().Select(q=>q.ProgrammaticName)),e.Current.BoundingRectangle);
-                        var a=TreeWalker.ControlViewWalker.GetParent(e);
-                        for(int i=0;i<3 && a!=null;i++,a=TreeWalker.ControlViewWalker.GetParent(a)) Console.WriteLine("ANCESTOR {0} {1}",a.Current.ControlType.ProgrammaticName,String.Join(",",a.GetSupportedPatterns().Select(q=>q.ProgrammaticName)));
-                    }
-                } catch(ElementNotAvailableException) {}
-            }
-            var nodes=GetTextNodes(page);var doc=GetDocumentLines(page);
-            Console.WriteLine("NODE_ROWS={0} DOC_ROWS={1}",Parse(nodes).Count,Parse(doc).Count);
-            return 0;
-        }
-
-
-        static int ScrollTest() {
-            for(int i=0;i<8;i++) {
-                var page=FindPage(FindWindow());
-                var nodes=GetTextNodes(page);var rows=Parse(nodes);
-                var month=nodes.FirstOrDefault(n=>YearMonth.IsMatch(n));
-                var markers=nodes.Where(s=>s=="上滑加载更多" || s.Contains("没有更多") || s.Contains("暂无记录") || s.Contains("到底了") || s.Contains("已全部加载")).Distinct();
-                object raw;
-                if(!page.TryGetCurrentPattern(ScrollPattern.Pattern,out raw)) { Console.WriteLine("No page scroll pattern"); break;}
-                var scroll=(ScrollPattern)raw;
-                Console.WriteLine("STEP={0}, Month={1}, rows={2}, earliest={3}, marker={4}, pos={5}, size={6}, vertical={7}",
-                    i,month,rows.Count,rows.Count>0?rows.Min(x=>x.Date):"none",string.Join(",",markers),scroll.Current.VerticalScrollPercent,scroll.Current.VerticalViewSize,scroll.Current.VerticallyScrollable);
-                if(!scroll.Current.VerticallyScrollable) break;
-                                var marker=page.FindFirst(TreeScope.Descendants, new PropertyCondition(AutomationElement.NameProperty,"上滑加载更多"));
-                object item;
-                GuardCapture(); scroll.SetScrollPercent(ScrollPattern.NoScroll,65);
-                Thread.Sleep(350);
-                GuardCapture(); scroll.SetScrollPercent(ScrollPattern.NoScroll,100);
-                if(marker!=null && marker.TryGetCurrentPattern(ScrollItemPattern.Pattern,out item)) {GuardCapture(); ((ScrollItemPattern)item).ScrollIntoView();}
-                Thread.Sleep(1200);
-            }
-            return 0;
-        }
-
-
 
         static bool QuietCapture=false;
         static volatile bool CancelCapture=false;
@@ -253,14 +164,14 @@ namespace WeChatBookViewer {
 
         sealed class RangeResult {
             public List<Row> Rows=new List<Row>();
-            public bool Complete; public bool EndConfirmed; public Dictionary<string,decimal[]> Totals=new Dictionary<string,decimal[]>(); public HashSet<string> Verified=new HashSet<string>();
+            public List<Row> Observed=new List<Row>(); public bool Complete; public bool EndConfirmed; public bool DateBoundaryConfirmed; public Dictionary<string,decimal[]> Totals=new Dictionary<string,decimal[]>(); public HashSet<string> Verified=new HashSet<string>();
             public string Reason="";
             public int Steps, LoadedCount; public string LoadedOldest, LoadedNewest;
         }
 
         static void LimitResult(RangeResult r,int cap) {
             if(cap<=0||r.Rows.Count<cap)return;
-            r.LoadedCount=r.Rows.Count; r.LoadedOldest=r.Rows.Last().Date; r.LoadedNewest=r.Rows.First().Date; r.Rows=r.Rows.Take(cap).ToList();
+            r.LoadedCount=r.Rows.Count; r.LoadedOldest=r.Rows.Last().Date; r.LoadedNewest=r.Rows.First().Date; r.Rows=r.Rows.Take(cap).ToList();r.Observed=r.Rows;
             var retained=new HashSet<string>(r.Rows.Select(x=>x.Date));
             r.Verified.IntersectWith(retained);
             foreach(var key in r.Totals.Keys.Where(x=>!retained.Contains(x)).ToList())r.Totals.Remove(key);
@@ -269,23 +180,48 @@ namespace WeChatBookViewer {
             r.Reason="达到数量上限；尾日及更早历史未确认。";
         }
 
-        static List<Row> ParseAnchored(string[] lines, int year, int month) {
-            var adjusted = new List<string>(); int prevMonth=month;
-            foreach(string raw in lines) {
-                string line=Clean(raw); if(YearMonth.IsMatch(line)) continue;
-                var match=Day.Match(line);
-                if(match.Success) {
-                    int m=int.Parse(match.Groups[1].Value);
-                    if(m>=1 && m<=12) {
-                        if(m>prevMonth) year--;
-                        prevMonth=m;
-                        adjusted.Add(year+"年"+m+"月");
+        // Derive a year only from an explicit heading or a uniquely bounded pair of headings.
+        static string[] ResolveDays(string[] lines) {
+            var next=new int?[lines.Length]; int? anchor=null;
+            for(int i=lines.Length-1;i>=0;i--) {
+                next[i]=anchor; var ym=YearMonth.Match(Clean(lines[i]));
+                if(ym.Success){int y=int.Parse(ym.Groups[1].Value),m=int.Parse(ym.Groups[2].Value);anchor=y>=2000&&y<=2100&&m>=1&&m<=12?(int?)(y*12+m-1):null;}
+            }
+            var result=new string[lines.Length];anchor=null;
+            for(int i=0;i<lines.Length;i++) {
+                string line=Clean(lines[i]);var ym=YearMonth.Match(line);
+                if(ym.Success){int y=int.Parse(ym.Groups[1].Value),m=int.Parse(ym.Groups[2].Value);anchor=y>=2000&&y<=2100&&m>=1&&m<=12?(int?)(y*12+m-1):null;continue;}
+                var dm=Day.Match(line);if(!dm.Success||!anchor.HasValue)continue;
+                int month=int.Parse(dm.Groups[1].Value),day=int.Parse(dm.Groups[2].Value);
+                if(month<1||month>12)continue;
+                int? candidate=null;
+                if(anchor.Value%12+1==month)candidate=anchor;
+                else if(next[i].HasValue&&next[i].Value<=anchor.Value){
+                    for(int j=anchor.Value;j>=next[i].Value;j--) {
+                        if(j%12+1!=month)continue;
+                        if(candidate.HasValue){candidate=null;break;}candidate=j;
                     }
                 }
-                adjusted.Add(line);
+                if(candidate.HasValue&&day>=1&&day<=DateTime.DaysInMonth(candidate.Value/12,month))
+                    result[i]=new DateTime(candidate.Value/12,month,day).ToString("yyyy-MM-dd",CultureInfo.InvariantCulture);
             }
-            return Parse(adjusted);
+            return result;
         }
+        static List<Row> ParseObserved(string[] lines){
+            var dates=ResolveDays(lines);var result=new List<Row>();
+            string date=null,raw=null;int? month=null,day=null;
+            for(int i=0;i<lines.Length;i++){
+                var line=Clean(lines[i]);if(YearMonth.IsMatch(line)){date=null;raw=null;month=null;day=null;continue;}
+                var dm=Day.Match(line);
+                if(dm.Success){date=dates[i];raw=line;int m=int.Parse(dm.Groups[1].Value),d=int.Parse(dm.Groups[2].Value);month=m>=1&&m<=12?(int?)m:null;day=d>=1&&d<=31&&(month==null||d<=DateTime.DaysInMonth(2000,month.Value))?(int?)d:null;continue;}
+                if(i<1||i+2>=lines.Length||!Time.IsMatch(line))continue;
+                string cat=Clean(lines[i-1]),merchant=Clean(lines[i+1]),amt=Clean(lines[i+2]);decimal a;
+                if(cat=="入"||cat=="出"||cat=="删除"||cat=="修改分类"||merchant=="删除"||merchant=="修改分类"||Time.IsMatch(merchant)||Day.IsMatch(merchant)||!Money.IsMatch(amt)||!decimal.TryParse(MoneySigns.Replace(amt,""),NumberStyles.AllowLeadingSign|NumberStyles.AllowDecimalPoint,CultureInfo.InvariantCulture,out a))continue;
+                result.Add(new Row{Date=date,RawDate=raw,Month=month,Day=day,Ordinal=result.Count+1,Time=line,Category=cat,Merchant=merchant,Amount=a,AmountText=amt});i+=2;
+            }
+            return result;
+        }
+        static List<Row> ParseAnchored(string[] lines,int year,int month){return ParseObserved(lines).Where(x=>x.Date!=null).ToList();}
         static string Key(Row r) {
             return r.Date+"\u001f"+r.Time+"\u001f"+r.Category+"\u001f"+r.Merchant+"\u001f"+r.AmountText;
         }
@@ -328,22 +264,22 @@ namespace WeChatBookViewer {
             int y=int.Parse(ym.Groups[1].Value), mth=int.Parse(ym.Groups[2].Value); if(y!=ChinaToday().Year||mth!=ChinaToday().Month)throw new InvalidOperationException("顶部年月不是本月，可能筛选了历史月份。请手动切回最新月份再采集。");
             int stalled=0, endStable=0;
             try { for(int step=0;step<=maxPages;step++) { if(CancelCapture || (QuietCapture && !SafeQuiet(FindWindow()))){result.Reason="用户取消或后台会话变化，保留已验证记录";return result;}
-                List<Row> parsed=null;
+                List<Row> parsed=null;List<Row> unverified=null;
                 for(int retry=0;retry<10;retry++) {
                     try {
                         page=FindPage(FindWindow()); lines=GetTextNodes(page);
-                        var candidate=ParseAnchored(lines,y,mth);
+                        var candidateAll=ParseObserved(lines);var candidate=candidateAll.Where(x=>x.Date!=null).ToList();if(candidateAll.Count>0&&AllFilter(page,lines))unverified=candidateAll;
                         if(candidate.Count>0 && AllFilter(page,lines) && DateOrder(candidate) && Prefix(result.Rows,candidate) && CheckSnapshot(lines,candidate,y,mth).CoverageOk) {
                             parsed=candidate;break;
                         }
                     } catch(InvalidOperationException) {} catch(ElementNotAvailableException) {} catch(System.Runtime.InteropServices.COMException) {}
                     Thread.Sleep(500);
                 }
-                if(parsed==null) {result.Reason="列表刷新、顺序、前缀或逐日小计核对未通过；保留上一可靠结果";return result;}
+                if(parsed==null) {if(unverified!=null){result.Observed=unverified;result.Verified.Clear();result.Totals.Clear();result.Complete=false;}result.Reason="列表刷新、顺序、前缀或逐日小计核对未通过；保留待核验观察";return result;}
                 if(CancelCapture || (QuietCapture && !SafeQuiet(FindWindow()))) {result.Reason="用户取消或前台条件改变，保留上一可靠结果";return result;} bool growth=parsed.Count>result.Rows.Count;
-                result.Rows=parsed; result.Totals=CheckSnapshot(lines,parsed,y,mth).Totals; result.Verified=new HashSet<string>(result.Totals.Keys); result.Steps=step; ReportProgress(step,parsed.Count,parsed[parsed.Count-1].Date,maxRecords,watch); if(maxRecords>0 && parsed.Count>=maxRecords) {LimitResult(result,maxRecords);return result;}
+                result.Rows=parsed;result.Observed=parsed; result.Totals=CheckSnapshot(lines,parsed,y,mth).Totals; result.Verified=new HashSet<string>(result.Totals.Keys); result.Steps=step; ReportProgress(step,parsed.Count,parsed[parsed.Count-1].Date,maxRecords,watch); if(maxRecords>0 && parsed.Count>=maxRecords) {LimitResult(result,maxRecords);return result;}
                 
-                if(Covers(parsed,cutoff)){result.Complete=true;result.Reason="已读取到请求起始日之前";return result;}
+                if(BoundedBoundary||Covers(parsed,cutoff)){result.Complete=true;result.DateBoundaryConfirmed=true;result.Reason="已确认请求起始日之前的日期边界";return result;}
                 bool loadMarker=lines.Any(s=>s=="上滑加载更多" || s.Contains("加载更多") || s.Contains("正在加载"));
                 bool explicitEnd=lines.Any(s=>s=="没有更多了" || s=="没有更多" || s=="已全部加载" || s=="已加载全部" || s=="到底了" || s=="没有更多记录了" || s=="已无更多记录");
                 scroll=PageScroll(page);
@@ -373,45 +309,6 @@ namespace WeChatBookViewer {
             }
             } catch(OperationCanceledException){result.Reason="用户取消，保留已核验结果";return result;} catch(InvalidOperationException){result.Reason="控件或后台条件变化，保留已核验结果";return result;} catch(System.Runtime.InteropServices.COMException){result.Reason="UIA刷新失败，保留已核验结果";return result;}  result.Reason="达到安全上限";return result;
         }
-        static string Csv(string s,bool text) {
-            s=s??"";
-            if(text && s.Length>0 && "=+-@\t\r".IndexOf(s[0])>=0) s="'"+s;
-            return "\""+s.Replace("\"","\"\"")+"\"";
-        }
-        static string Export(List<Row> rows,bool complete,string label) {
-            var folder=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"exports");
-            Directory.CreateDirectory(folder);
-            string name="wechat-"+label+"-"+DateTime.Now.ToString("yyyyMMdd-HHmmss-fff")+(complete?"":"-partial")+"-"+Guid.NewGuid().ToString("N").Substring(0,6)+".csv";
-            var path=Path.Combine(folder,name);
-            var sb=new StringBuilder("日期,时间,分类,金额原文,商户\r\n");
-            foreach(var r in rows) sb.AppendLine(String.Join(",",Csv(r.Date,false),Csv(r.Time,false),Csv(r.Category,true),Csv(r.AmountText,false),Csv(r.Merchant,true)));
-            using(var file=new FileStream(path,FileMode.CreateNew,FileAccess.Write,FileShare.None))
-            using(var writer=new StreamWriter(file,new UTF8Encoding(true))) writer.Write(sb.ToString());
-            return path;
-        }
-        static int RunRange(string[] args) {
-            var now=DateTime.Today;
-            string cutoff=null,label="all";
-            if(args.Contains("--7")) {cutoff=now.AddDays(-6).ToString("yyyy-MM-dd");label="7d";}
-            if(args.Contains("--14")) {cutoff=now.AddDays(-13).ToString("yyyy-MM-dd");label="14d";}
-            if(args.Contains("--month")) {cutoff=now.AddMonths(-1).ToString("yyyy-MM-dd");label="month";}
-            var result=Scan(cutoff,200,args.Contains("--cap2000")?2000:0);
-            if(!Console.IsErrorRedirected) Console.Error.WriteLine(); var selected=result.Rows.Where(r=>cutoff==null || String.CompareOrdinal(r.Date,cutoff)>=0).Where(r=>String.CompareOrdinal(r.Date,now.ToString("yyyy-MM-dd"))<=0).ToList();
-            Console.WriteLine("RANGE={0} COMPLETE={1} ROWS={2} LOADED={3} PAGES={4} EARLIEST={5} LATEST={6} REASON={7}",
-                label,result.Complete,selected.Count,result.Rows.Count,result.Steps,selected.Count>0?selected.Min(r=>r.Date):"none",selected.Count>0?selected.Max(r=>r.Date):"none",result.Reason);
-            if(args.Contains("--test-ranges")) {
-                foreach(var span in new [] {new {label="7d",cut=now.AddDays(-6).ToString("yyyy-MM-dd")},new {label="14d",cut=now.AddDays(-13).ToString("yyyy-MM-dd")},new {label="month",cut=now.AddMonths(-1).ToString("yyyy-MM-dd")}}) {
-                    var r=result.Rows.Where(x=>String.CompareOrdinal(x.Date,span.cut)>=0 && String.CompareOrdinal(x.Date,now.ToString("yyyy-MM-dd"))<=0).ToList();
-                    Console.WriteLine("RANGE={0} COMPLETE={1} ROWS={2} START={3} END={4}",span.label,result.Complete||Covers(result.Rows,span.cut),r.Count,span.cut,now.ToString("yyyy-MM-dd"));
-                }
-            }
-            if(args.Contains("--csv") && selected.Count>0) Console.WriteLine("CSV={0}",Export(selected,result.Complete,label));
-            if(!args.Contains("--probe") && !args.Contains("--test-ranges")) {
-                Console.WriteLine("日期\t时间\t分类\t金额原文\t商户");
-                foreach(var r in selected) Console.WriteLine("{0}\t{1}\t{2}\t{3}\t{4}",r.Date,r.Time,r.Category,r.AmountText,r.Merchant);
-            }
-            return result.Complete?0:3;
-        }
         static int RangeTests() {
             SelfTest();
             var s=new[]{"2027年1月","1月1日","购物","08:00","A","-1.20","12月31日","餐饮","17:00","B","-0.01","2026年11月","11月30日","购物","09:20","C","-2.00"};
@@ -420,7 +317,6 @@ namespace WeChatBookViewer {
             Assert(DateOrder(r),"descending date");
             Assert(Prefix(r.Take(2).ToList(),r) && !Prefix(r,r.Take(2).ToList()),"prefix");
             Assert(Covers(r,"2026-12-01")&&!Covers(r,"2026-11-30"),"strict cutoff");
-            Assert(Csv("=1+1",true)=="\"'=1+1\"","CSV formula prevention");
                         var auditData=new[]{"2026年12月","12月22日","出","2.40","入","0.00","餐饮","08:57","A","-1.20","餐饮","08:57","A","-1.20","12月21日","出","5.00","入","0.00","购物","09:00","B","-1.00"};
             var auditRows=ParseAnchored(auditData,2026,12);
             Assert(auditRows.Count==3,"duplicate retained in aggregate");
@@ -430,7 +326,18 @@ namespace WeChatBookViewer {
             Assert(!Prefix(auditRows,new List<Row>{auditRows[0],auditRows[2],auditRows[1]}),"reordered page rejected");
             Assert(!Prefix(auditRows,new List<Row>{auditRows[2],auditRows[0],auditRows[1]}),"new head during read rejected");
             Assert(Prefix(auditRows.Take(1).ToList(),auditRows),"overlap preserves repeated records");
-            Console.WriteLine("PASS: 12 additional range/audit tests");return 0;
+            var sparse=new[]{"2026年12月","12月22日","出","1.00","入","0.00","购物","09:00","A","-1.00","2025年11月","11月15日","出","2.00","入","0.00","购物","09:01","B","-2.00"};
+            var sr=ParseAnchored(sparse,2026,12);
+            Assert(sr.Count==2&&sr[1].Date=="2025-11-15","explicit sparse year");
+            Assert(CheckSnapshot(sparse,sr,2026,12,true).CoverageOk,"explicit sparse totals");
+            var ambiguous=new[]{"2026年12月","11月15日","购物","09:01","A","-2.00"};
+            Assert(ParseAnchored(ambiguous,2026,12).Count==0&&ParseObserved(ambiguous).Count==1&&ParseObserved(ambiguous)[0].Date==null,"unbounded year not guessed, observation retained");
+            var missing=new[]{"2026年12月","12月22日","出","1.00","入","0.00","购物","09:00","A","-1.00","12月21日","出","4.00","入","0.00","12月20日","出","2.00","入","0.00","购物","08:00","B","-2.00"};
+            var mr=ParseAnchored(missing,2026,12);var mc=CheckSnapshot(missing,mr,2026,12);
+            Assert(!mc.CoverageOk&&!mc.Totals.ContainsKey("2026-12-21"),"nonzero missing details not zero");
+            var zero=missing.Select(x=>x=="4.00"?"0.00":x).ToArray();
+            Assert(CheckSnapshot(zero,mr,2026,12).CoverageOk&&CheckSnapshot(zero,mr,2026,12).Totals.ContainsKey("2026-12-21"),"explicit empty day");
+            RemainingReadControls=5;Assert(!DebitReadControls(6)&&RemainingReadControls==5,"reject before fetching names");Assert(DebitReadControls(3)&&RemainingReadControls==2&&!DebitReadControls(3),"cumulative conservative read budget");RemainingReadControls=-1;Console.WriteLine("PASS: 18 additional range/audit tests");return 0;
         }
 
 
@@ -440,53 +347,35 @@ namespace WeChatBookViewer {
         }
         static Check CheckSnapshot(string[] lines, List<Row> rows, int year, int month, bool includeOldest=false) {
             var result=new Check { TimeLabels=lines.Count(l=>Time.IsMatch(Clean(l))), Rows=rows.Count };
-            var dayTotals = new Dictionary<string,decimal[]>();
-            int prevMonth=month;
+            var dates=ResolveDays(lines);var dayTotals=new Dictionary<string,decimal[]>();
+            var headers=new HashSet<string>();string tail=null;
             for(int i=0;i<lines.Length;i++) {
-                var dm=Day.Match(Clean(lines[i])); if(!dm.Success)continue;
-                int m=int.Parse(dm.Groups[1].Value), d=int.Parse(dm.Groups[2].Value);
-                if(m<1 || m>12)continue;
-                if(m>prevMonth)year--;prevMonth=m;
-                if(d<1 || d>DateTime.DaysInMonth(year,m))continue;
-                string date=new DateTime(year,m,d).ToString("yyyy-MM-dd");
+                if(!Day.IsMatch(Clean(lines[i])))continue;
+                string date=dates[i];if(date==null){result.MissingDayHeaders++;continue;}
+                if(tail!=null&&String.CompareOrdinal(date,tail)>0){result.UnmatchedDays++;continue;}
+                tail=date;
+                if(!headers.Add(date)){result.UnmatchedDays++;continue;}
                 if(i+4>=lines.Length || Clean(lines[i+1])!="出" || Clean(lines[i+3])!="入")continue;
                 decimal outTotal,inTotal;
                 if(decimal.TryParse(MoneySigns.Replace(Clean(lines[i+2]),""),NumberStyles.Number,CultureInfo.InvariantCulture,out outTotal) &&
-                   decimal.TryParse(MoneySigns.Replace(Clean(lines[i+4]),""),NumberStyles.Number,CultureInfo.InvariantCulture,out inTotal))
+                   decimal.TryParse(MoneySigns.Replace(Clean(lines[i+4]),""),NumberStyles.Number,CultureInfo.InvariantCulture,out inTotal)&&outTotal>=0&&inTotal>=0)
                     dayTotals[date]=new[]{outTotal,inTotal};
             }
-            // The oldest loaded day may straddle a page; do not compare its full-day total.
-            string tail=rows.Count>0?rows.Last().Date:"";
-            foreach(var g in rows.GroupBy(r=>r.Date)) {
-                if(g.Key==tail && !includeOldest)continue;
+            var groups=rows.GroupBy(r=>r.Date).ToDictionary(x=>x.Key,x=>x.ToList());
+            foreach(var date in groups.Keys)if(!headers.Contains(date))result.MissingDayHeaders++;
+            foreach(var date in headers) {
+                // The boundary is the oldest visible header, not the oldest successfully parsed transaction.
+                if(date==tail&&!includeOldest)continue;
                 decimal[] totals;
-                if(!dayTotals.TryGetValue(g.Key,out totals)){result.MissingDayHeaders++;continue;}
+                if(!dayTotals.TryGetValue(date,out totals)){result.MissingDayHeaders++;continue;}
+                List<Row> g;if(!groups.TryGetValue(date,out g))g=new List<Row>();
                 result.CheckedDays++;
-                var outSum=g.Where(r=>r.AmountText.StartsWith("-")||r.AmountText.StartsWith("¥-")||r.AmountText.StartsWith("￥-")).Sum(r=>Math.Abs(r.Amount));
-                var inSum=g.Where(r=>r.AmountText.StartsWith("+")||r.AmountText.StartsWith("¥+")||r.AmountText.StartsWith("￥+")).Sum(r=>Math.Abs(r.Amount));
-                if(outSum==totals[0] && inSum==totals[1]){result.MatchedDays++; result.Totals[g.Key]=totals;}else result.UnmatchedDays++;
+                var outSum=g.Where(r=>Direction(r)=="expense").Sum(r=>Math.Abs(r.Amount));
+                var inSum=g.Where(r=>Direction(r)=="income").Sum(r=>Math.Abs(r.Amount));
+                if(outSum==totals[0]&&inSum==totals[1]&&g.Count(x=>Direction(x)=="unknown")==0){result.MatchedDays++;result.Totals[date]=totals;}
+                else result.UnmatchedDays++;
             }
             return result;
-        }
-        static int AuditLoaded() {
-            var page=FindPage(FindWindow());
-            var scroll=PageScroll(page);
-            if(scroll.Current.VerticallyScrollable) scroll.SetScrollPercent(ScrollPattern.NoScroll,0);
-            Thread.Sleep(650);
-            page=FindPage(FindWindow());
-            var lines=GetTextNodes(page);
-            var ym=lines.Select(s=>YearMonth.Match(s)).FirstOrDefault(a=>a.Success);
-            if(ym==null)throw new InvalidOperationException("无法确认顶部日期。");
-            int y=int.Parse(ym.Groups[1].Value),m=int.Parse(ym.Groups[2].Value);
-            var rows=ParseAnchored(lines,y,m);
-            if(rows.Count==0)throw new InvalidOperationException("未取得可审计记录。");
-            var q=CheckSnapshot(lines,rows,y,m);
-            Thread.Sleep(650);
-            var rows2=ParseAnchored(GetTextNodes(FindPage(FindWindow())),y,m);
-            bool same=rows.Count==rows2.Count && Prefix(rows,rows2);
-            Console.WriteLine("AUDIT_ROWS={0} TIME_LABELS={1} SAME_SNAPSHOT={2} DATE_ORDER={3} FULL_DAYS_CHECKED={4} MATCHED={5} MISMATCH={6} HEADER_MISSING={7} oldestDayExcluded=True",
-                q.Rows,q.TimeLabels,same,DateOrder(rows),q.CheckedDays,q.MatchedDays,q.UnmatchedDays,q.MissingDayHeaders);
-            return q.TimeLabels==q.Rows && same && DateOrder(rows) ? 0:3;
         }
         static void ReportProgress(int step,int count,string date,int cap,Stopwatch watch) { if(QuietCapture)return;
             if(Console.IsErrorRedirected) {
@@ -500,30 +389,6 @@ namespace WeChatBookViewer {
                 meter="["+new string('#',filled)+new string('-',24-filled)+"] "+Math.Min(100,(int)((long)count*100/cap))+"%（数量上限）";
             } else meter="["+"|/-\\"[step%4]+"]  历史总量未知";
             Console.Error.Write("\r"+(meter+"  "+count+" 条 | "+date+" | "+watch.Elapsed.ToString(@"mm\:ss")).PadRight(85));
-        }
-        static void Help() {
-            Console.WriteLine("微信记账本范围采集器\n--7 / --14 / --month / --all : 范围\n--csv : 保存本地CSV\n--probe : 仅显示状态，不输出明细\n--cap2000 : 全量扫描2000条上限（不是完整历史）\n--audit-loaded : 审计当前已加载账单，不获取更早记录\n--self-test : 合成测试\n--help : 显示帮助");
-        }
-
-        [MTAThread]
-        static int LegacyMain(string[] args) {
-            Console.OutputEncoding = new UTF8Encoding(false);
-            try {
-                if(args.Contains("--help")) {Help();return 0;} if(args.Contains("--audit-loaded")) return AuditLoaded(); if(args.Contains("--self-test")) return RangeTests(); if(args.Contains("--all") || args.Contains("--7") || args.Contains("--14") || args.Contains("--month") || args.Contains("--test-ranges")) return RunRange(args); if(args.Contains("--diagnose")) return Diagnose(); if(args.Contains("--scroll-test")) return ScrollTest();
-                bool probe=args.Contains("--probe");
-                var rows=Read(args.Contains("--open-details"));
-                Console.WriteLine("读取成功：当前已加载并可解析的 {0} 条记录（不是全月完整账单）。",rows.Count);
-                Console.WriteLine("日期范围：{0} 至 {1}",rows.Min(r=>r.Date),rows.Max(r=>r.Date));
-                if(!probe) {
-                    Console.WriteLine("日期\t时间\t分类\t金额原文\t商户");
-                    foreach(var r in rows) Console.WriteLine("{0}\t{1}\t{2}\t{3}\t{4}",r.Date,r.Time,r.Category,r.AmountText,r.Merchant);
-                }
-                return 0;
-            } catch(Exception e) {
-                // No dumps of document contents, UI trees, or financial information.
-                Console.Error.WriteLine("读取未完成："+ (e is InvalidOperationException ? e.Message : e.GetType().Name + " (0x"+e.HResult.ToString("X8")+")"));
-                return 2;
-            }
         }
     }
 }

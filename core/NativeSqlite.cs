@@ -78,18 +78,24 @@ namespace XLedger {
         }
         public long Count(string sql,params object[] args){var r=Run(sql,args);return r.Count==0?0:Convert.ToInt64(r[0]["n"]);}
         public void BackupTo(string dest) {
-            dest=Path.GetFullPath(dest); Directory.CreateDirectory(Path.GetDirectoryName(dest)); if(File.Exists(dest))throw new InvalidOperationException("目标已存在，不覆盖。"); using(var reserved=new FileStream(dest,FileMode.CreateNew,FileAccess.Write,FileShare.None)){}
-            using(var d=new Db(dest,true)){
-                IntPtr b=Native.sqlite3_backup_init(d.handle,Native.Z("main"),handle,Native.Z("main"));
-                if(b==IntPtr.Zero)throw new InvalidOperationException("备份初始化失败。");
-                int final=0;
-                try{
-                    int busy=0;
-                    for(;;){int r=Native.sqlite3_backup_step(b,128);if(r==Native.DONE)break;if(r==Native.OK)continue;if((r==Native.BUSY||r==Native.LOCKED)&&busy++<20){Thread.Sleep(100);continue;}Check(r);}
-                }finally{final=Native.sqlite3_backup_finish(b);}
-                Check(final);
-                var check=d.Run("PRAGMA quick_check"); if(check.Count!=1||!Object.Equals(check[0]["quick_check"],"ok"))throw new InvalidOperationException("备份一致性检查失败。");
-            }
+            dest=Path.GetFullPath(dest);Directory.CreateDirectory(Path.GetDirectoryName(dest));
+            if(File.Exists(dest)||Directory.Exists(dest))throw new InvalidOperationException("目标已存在，不覆盖。");
+            string temp=Path.Combine(Path.GetDirectoryName(dest),".xledger-backup-"+Guid.NewGuid().ToString("N")+".sqlite");
+            try {
+                using(var reserved=new FileStream(temp,FileMode.CreateNew,FileAccess.Write,FileShare.None)){}
+                using(var d=new Db(temp,true)){
+                    IntPtr b=Native.sqlite3_backup_init(d.handle,Native.Z("main"),handle,Native.Z("main"));
+                    if(b==IntPtr.Zero)throw new InvalidOperationException("备份初始化失败。");
+                    int final=0;try {
+                        int busy=0;
+                        for(;;){int r=Native.sqlite3_backup_step(b,128);if(r==Native.DONE)break;if(r==Native.OK)continue;if((r==Native.BUSY||r==Native.LOCKED)&&busy++<20){Thread.Sleep(100);continue;}Check(r);}
+                    }finally{final=Native.sqlite3_backup_finish(b);}
+                    Check(final);d.Run("PRAGMA journal_mode=DELETE");
+                    var check=d.Run("PRAGMA quick_check");if(check.Count!=1||!Object.Equals(check[0]["quick_check"],"ok"))throw new InvalidOperationException("备份一致性检查失败。");
+                }
+                using(var verify=new Db(temp,false)){var check=verify.Run("PRAGMA quick_check");if(check.Count!=1||!Object.Equals(check[0]["quick_check"],"ok"))throw new InvalidOperationException("备份重新打开验证失败。");}
+                File.Move(temp,dest);
+            }finally{foreach(var f in new[]{temp,temp+"-wal",temp+"-shm",temp+"-journal"})if(File.Exists(f))File.Delete(f);}
         }
         public void Dispose(){if(handle!=IntPtr.Zero){Native.sqlite3_close_v2(handle);handle=IntPtr.Zero;}}
     }

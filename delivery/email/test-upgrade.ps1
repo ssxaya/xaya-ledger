@@ -77,7 +77,18 @@ try{
  $partial=[IO.File]::ReadAllText($dj)|ConvertFrom-Json;$partial.complete=$false
  $part=Join-Path $tmp 'partial.json';Set-Text $part ($partial|ConvertTo-Json -Compress -Depth 12)
  Run-Mail @('send','--draft',$part,'--confirm') 2|Out-Null
- Run-Mail @('send','--draft',$part,'--confirm','--allow-partial')|Out-Null
+ Run-Mail @('send','--draft',$part,'--confirm','--allow-partial') 2|Out-Null
+ $partialData=Join-Path $tmp 'partial-dataset.json'
+ & $core dataset --all-sources --from 2026-01-01 --to 2026-01-02 --db $db --out $partialData | Out-Null
+ Assert ($LASTEXITCODE -eq 3) 'Partial dataset must be explicit'
+ Run-Mail @('send','--input',$partialData,'--confirm') 2|Out-Null
+ Run-Mail @('send','--input',$partialData,'--confirm','--allow-partial')|Out-Null
+ $regenerated=Join-Path $tmp 'regenerated';New-Item -ItemType Directory -Path $regenerated|Out-Null
+ $sameName=Join-Path $regenerated 'dataset.json';$copy=[IO.File]::ReadAllText($dataset);Set-Text $sameName ([regex]::Replace($copy,'"generated_at":"[^"]+"' ,'"generated_at":"2026-01-03T01:02:03Z"',1))
+ $r=Run-Mail @('send','--input',$dataset,'--attach',$dataset,'--job-key','synthetic-period','--confirm')
+ Assert ($r.status -eq 'picked_up') 'First business delivery failed'
+ $r=Run-Mail @('send','--input',$sameName,'--attach',$sameName,'--job-key','synthetic-period','--confirm')
+ Assert ($r.status -eq 'duplicate') 'Regenerated dataset was sent twice'
  Run-Mail @('accounts','remove','first','--confirm')|Out-Null
  $r=Run-Mail @('accounts','list');Assert ($r.accounts.Length -eq 1 -and $r.default_account -eq 'second') 'Remove account wrong'
  Write-Output 'PASS: multiple/default accounts, direct confirmed send, explicit recipient, raw UTF-8 CSV/JSON, long text, binary exclusion, HTML MIME/safety, partial opt-in, duplicate suppression.'

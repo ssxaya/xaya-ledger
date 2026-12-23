@@ -17,12 +17,14 @@ dist/
 .env*
 TEST-REAL.md
 !protocol/capture-v1.schema.json
+!protocol/capture-v2.schema.json
 !tests/fixtures/example-bank.json
 *.xlsx
 *.eml
 *.html
 *.txt
 !protocol/dataset-v1.schema.json
+!protocol/dataset-v2.schema.json
 !tests/fixtures/plugin-registry.json
 *.dpapi
 *.pending

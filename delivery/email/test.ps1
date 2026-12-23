@@ -52,10 +52,15 @@ try {
     Set-Utf8 $broken 'not a directory'
     $badProfile=Join-Path $tmp 'bad-profile.json'
     Set-Utf8 $badProfile (@{mode='pickup';from='sender@example.invalid';to=@('recipient@example.invalid');pickup_directory='broken';state_directory='bad-state'} | ConvertTo-Json)
+    Invoke-Case @('send','--draft',$textDraft,'--profile',$badProfile,'--confirm') 2 | Out-Null
+    Assert-True (@(Get-ChildItem -LiteralPath (Join-Path $tmp 'bad-state') -Filter *.pending).Count -eq 0) 'Definite local failure created a pending delivery'
+    Remove-Item -LiteralPath $broken
+    $r=Invoke-Case @('send','--draft',$textDraft,'--profile',$badProfile,'--confirm') 0
+    Assert-True ($r.status -eq 'picked_up') 'Corrected pickup destination could not be retried'
+    $sent=Join-Path (Join-Path $tmp 'bad-state') ($r.delivery_id+'.sent')
+    Move-Item -LiteralPath $sent -Destination (Join-Path (Join-Path $tmp 'bad-state') ($r.delivery_id+'.pending'))
     Invoke-Case @('send','--draft',$textDraft,'--profile',$badProfile,'--confirm') 3 | Out-Null
-    Assert-True (@(Get-ChildItem -LiteralPath (Join-Path $tmp 'bad-state') -Filter *.pending).Count -eq 1) 'Uncertain delivery did not preserve pending marker'
-    Invoke-Case @('send','--draft',$textDraft,'--profile',$badProfile,'--confirm') 3 | Out-Null
-    Assert-True (@(Get-ChildItem -LiteralPath (Join-Path $tmp 'bad-state') -Filter *.pending).Count -eq 1) 'Pending message was retried'
+    Assert-True (@(Get-ChildItem -LiteralPath (Join-Path $tmp 'broken') -Filter *.eml).Count -eq 1) 'Uncertain pending delivery was retried'
     $metaPath=$draft+'.draft.json'
     $original=[IO.File]::ReadAllText($metaPath)
     $modified=$original | ConvertFrom-Json
