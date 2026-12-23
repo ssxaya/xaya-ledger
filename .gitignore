@@ -1,7 +1,8 @@
-# Local financial data/source test data never publish
+# Private financial data, private tests, generated outputs
 data/
 test-private/
 exports/
+dist/
 *.sqlite*
 *.db*
 *.csv
@@ -12,4 +13,8 @@ exports/
 *.exe
 *.dll
 *.pdb
+*.zip
+.env*
 TEST-REAL.md
+!protocol/capture-v1.schema.json
+!tests/fixtures/example-bank.json

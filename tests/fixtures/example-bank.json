@@ -1,0 +1,67 @@
+{
+  "schema_version": 1,
+  "provider": "example-bank",
+  "source_id": "sample",
+  "run_id": "example-1",
+  "started_at": "2026-01-01T00:00:00Z",
+  "finished_at": "2026-01-01T00:01:00Z",
+  "timezone": "UTC",
+  "currency": "USD",
+  "request": {
+    "mode": "date",
+    "from": "2026-01-01",
+    "to": "2026-01-01",
+    "count": null
+  },
+  "observed": {
+    "oldest": "2026-01-01",
+    "newest": "2026-01-01",
+    "loaded_count": 2,
+    "returned_count": 2
+  },
+  "status": "complete",
+  "stop_reason": "synthetic fixture",
+  "source_end_confirmed": false,
+  "coverage": {
+    "verified_days": [
+      "2026-01-01"
+    ],
+    "partial_days": [],
+    "unknown_days": []
+  },
+  "daily_totals": [
+    {
+      "date": "2026-01-01",
+      "currency": "USD",
+      "income_minor": 0,
+      "expense_minor": 240,
+      "evidence": "synthetic fixture"
+    }
+  ],
+  "rows": [
+    {
+      "provider_transaction_id": null,
+      "date": "2026-01-01",
+      "time": null,
+      "merchant": "Example shop",
+      "category": null,
+      "amount_minor": -120,
+      "amount_text": "1.20",
+      "direction": "expense",
+      "currency": "USD",
+      "source_ordinal": 1
+    },
+    {
+      "provider_transaction_id": null,
+      "date": "2026-01-01",
+      "time": null,
+      "merchant": "Example shop",
+      "category": null,
+      "amount_minor": -120,
+      "amount_text": "1.20",
+      "direction": "expense",
+      "currency": "USD",
+      "source_ordinal": 2
+    }
+  ]
+}

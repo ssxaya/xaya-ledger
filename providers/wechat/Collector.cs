@@ -255,12 +255,12 @@ namespace WeChatBookViewer {
             public List<Row> Rows=new List<Row>();
             public bool Complete; public bool EndConfirmed; public Dictionary<string,decimal[]> Totals=new Dictionary<string,decimal[]>(); public HashSet<string> Verified=new HashSet<string>();
             public string Reason="";
-            public int Steps;
+            public int Steps, LoadedCount; public string LoadedOldest, LoadedNewest;
         }
 
         static void LimitResult(RangeResult r,int cap) {
             if(cap<=0||r.Rows.Count<cap)return;
-            r.Rows=r.Rows.Take(cap).ToList();
+            r.LoadedCount=r.Rows.Count; r.LoadedOldest=r.Rows.Last().Date; r.LoadedNewest=r.Rows.First().Date; r.Rows=r.Rows.Take(cap).ToList();
             var retained=new HashSet<string>(r.Rows.Select(x=>x.Date));
             r.Verified.IntersectWith(retained);
             foreach(var key in r.Totals.Keys.Where(x=>!retained.Contains(x)).ToList())r.Totals.Remove(key);

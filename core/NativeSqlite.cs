@@ -6,7 +6,7 @@ using System.Text;
 using System.Threading;
 
 [assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-namespace WeChatBookViewer {
+namespace XLedger {
     // The OS-maintained SQLite library is loaded from System32, never from the working folder.
 
     internal static class Native {
