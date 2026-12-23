@@ -24,3 +24,6 @@ TEST-REAL.md
 *.txt
 !protocol/dataset-v1.schema.json
 !tests/fixtures/plugin-registry.json
+*.dpapi
+*.pending
+*.sent

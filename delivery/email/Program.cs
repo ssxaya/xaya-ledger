@@ -22,6 +22,7 @@ namespace XLedger.Mail {
         public int schema_version { get; set; }
         public string subject { get; set; }
         public string body { get; set; }
+        public string html_body { get; set; }
         public string dataset_id { get; set; }
         public string from_date { get; set; }
         public string to_date { get; set; }
@@ -39,8 +40,11 @@ namespace XLedger.Mail {
         public int port { get; set; }
         public string username { get; set; }
         public string password_env { get; set; }
+        public string tls { get; set; }
+        public string auth { get; set; }
+        [ScriptIgnore] public MailAccount account { get; set; }
     }
-    internal static class Program {
+    internal static partial class Program {
         const int Schema=1, MaxAttachment=8*1024*1024, MaxDraft=16*1024*1024, MaxBody=1024*1024;
         static UTF8Encoding Utf8=new UTF8Encoding(false,true);
         static JavaScriptSerializer JsonSerializer() {
@@ -86,13 +90,13 @@ namespace XLedger.Mail {
             public Args(string[] argv,int skip) {
                 for(int i=skip;i<argv.Length;i++){
                     string k=argv[i];if(!k.StartsWith("--",StringComparison.Ordinal))throw new ArgumentException("Unexpected argument.");
-                    string v="true";if(k!="--confirm"&&k!="--allow-partial"){
+                    string v="true";if(k!="--confirm"&&k!="--allow-partial"&&k!="--save-unverified"&&k!="--default"){
                         if(i+1>=argv.Length||argv[i+1].StartsWith("--",StringComparison.Ordinal))throw new ArgumentException("Missing option value: "+k);
                         v=argv[++i];
                     }
                     List<string> x;
                     if(!map.TryGetValue(k,out x)){x=new List<string>();map.Add(k,x);}
-                    else if(k!="--attach")throw new ArgumentException("Repeated option: "+k);
+                    else if(k!="--attach"&&k!="--to")throw new ArgumentException("Repeated option: "+k);
                     x.Add(v);
                 }
             }
@@ -106,6 +110,8 @@ namespace XLedger.Mail {
             if(d==null||d.schema_version!=Schema||d.attachments==null)throw new ArgumentException("Unsupported draft format.");
             SingleLine(d.subject,"subject",500);
             if(d.body==null||Utf8.GetByteCount(d.body)>MaxBody)throw new ArgumentException("Invalid or oversized body.");
+            ValidateText(d.body);
+            if(d.html_body!=null){if(Utf8.GetByteCount(d.html_body)>MaxBody)throw new ArgumentException("HTML exceeds size limit."); SafeHtml(d.html_body); }
             if(d.attachments.Length>20)throw new ArgumentException("Too many attachments.");
             long sum=0;var names=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach(var a in d.attachments){
@@ -116,7 +122,7 @@ namespace XLedger.Mail {
         }
         static string DraftDigest(Draft d) {
             var canonical=new{d.schema_version,d.subject,d.body,d.dataset_id,d.from_date,d.to_date,d.complete,attachments=d.attachments.Select(x=>new{x.name,x.sha256}).ToArray()};
-            return Sha(Utf8.GetBytes(JsonSerializer().Serialize(canonical)));
+            return Sha(Utf8.GetBytes(JsonSerializer().Serialize(canonical)+(d.html_body==null?"":"\nHTML\n"+d.html_body)));
         }
         static string DraftPath(string requested) {
             return requested.EndsWith(".eml",StringComparison.OrdinalIgnoreCase)?requested+".draft.json":requested;
@@ -149,6 +155,7 @@ namespace XLedger.Mail {
             else if(p.mode=="smtp"){
                 SingleLine(p.host,"SMTP host",253);
                 if(Uri.CheckHostName(p.host)==UriHostNameType.Unknown||p.port<1||p.port>65535)throw new ArgumentException("Invalid SMTP endpoint.");
+                p.tls="starttls";p.auth=p.username==null?"none":"password";
                 if(String.IsNullOrWhiteSpace(p.username)!=String.IsNullOrWhiteSpace(p.password_env))throw new ArgumentException("SMTP username and password_env must be set together.");
                 if(p.password_env!=null&&!System.Text.RegularExpressions.Regex.IsMatch(p.password_env,@"^[A-Za-z_][A-Za-z0-9_]*$"))throw new ArgumentException("Invalid password_env variable name.");
             }else throw new ArgumentException("Mail profile mode must be pickup or smtp.");
@@ -160,9 +167,10 @@ namespace XLedger.Mail {
                 m.From=new MailAddress(p.from);
                 foreach(string to in p.to)m.To.Add(to);
                 m.Subject=d.subject;m.SubjectEncoding=Utf8;m.Body=d.body;m.BodyEncoding=Utf8;m.IsBodyHtml=false; m.Headers.Add("X-XLedger",DraftDigest(d));
+                if(d.html_body!=null){m.AlternateViews.Add(AlternateView.CreateAlternateViewFromString(d.body,Utf8,MediaTypeNames.Text.Plain));m.AlternateViews.Add(AlternateView.CreateAlternateViewFromString(d.html_body,Utf8,MediaTypeNames.Text.Html));}
                 foreach(var a in d.attachments){
                     var bytes=Convert.FromBase64String(a.bytes_base64);
-                    var attachment=new Attachment(new MemoryStream(bytes,false),a.name,MediaTypeNames.Application.Octet);
+                    var attachment=new Attachment(new MemoryStream(bytes,false),a.name,ContentTypeFor(a.name));
                     attachment.NameEncoding=Utf8;m.Attachments.Add(attachment);
                 }
                 return m;
@@ -187,12 +195,15 @@ namespace XLedger.Mail {
         }
         static Profile Dummy() {return new Profile{from="draft@xledger.invalid",to=new[]{"recipient@xledger.invalid"}};}
         static Draft CreateDraft(Args a) {
-            string input=a.Get("--input"),text=a.Get("--text"),file=a.Get("--text-file");
-            if(new[]{input,text,file}.Count(x=>x!=null)!=1)throw new ArgumentException("Choose exactly one --input, --text, or --text-file.");
-            if(a.Has("--body")&&a.Get("--body")!="text")throw new ArgumentException("Only text bodies are supported.");
+            string input=a.Get("--input"),text=a.Get("--text"),file=a.Get("--text-file"),htmlFile=a.Get("--html-file");
+            if(new[]{input,text,file,htmlFile}.Count(x=>x!=null)!=1)throw new ArgumentException("Choose exactly one --input, --text, --text-file or --html-file.");
+            bool rich=htmlFile!=null||input!=null&&a.Get("--body")=="html"; if(a.Has("--body")&&a.Get("--body")!=(rich?"html":"text"))throw new ArgumentException("Body mode does not match the input.");
+            if(a.Has("--fallback-text-file")&&!rich)throw new ArgumentException("Fallback text requires HTML input.");
             Dataset data=input==null?null:OutputData.Load(input);
             string subject=a.Get("--subject")??(data==null?"XLedger message":"XLedger "+data.range.from+" to "+data.range.to);
-            string body=data==null?(file==null?text:ReadSmall(file,MaxBody)):OutputData.Summary(data);
+            string html=null; string body;
+            if(rich){html=htmlFile==null?DatasetHtml(data):ReadBody(htmlFile);string derived=SafeHtml(html);body=a.Has("--fallback-text-file")?ReadBody(a.Required("--fallback-text-file")):derived;}
+            else body=data==null?(file==null?text:ReadBody(file)):OutputData.Summary(data);
             if(data!=null&&!data.complete)body="Coverage: PARTIAL / INCOMPLETE\r\n"+body;
             var list=new List<FrozenAttachment>();long sum=0;
             foreach(string path in a.Many("--attach")){
@@ -200,11 +211,11 @@ namespace XLedger.Mail {
                 sum+=bytes.Length;if(sum>MaxAttachment)throw new ArgumentException("Attachments exceed 8 MiB total.");
                 list.Add(new FrozenAttachment{name=name,bytes_base64=Convert.ToBase64String(bytes),sha256=Sha(bytes)});
             }
-            var d=new Draft{schema_version=Schema,subject=subject,body=body,dataset_id=data==null?null:data.dataset_id,from_date=data==null?null:data.range.from,to_date=data==null?null:data.range.to,complete=data==null?(bool?)null:data.complete,attachments=list.ToArray()};
+            var d=new Draft{schema_version=Schema,subject=subject,body=body,html_body=html,dataset_id=data==null?null:data.dataset_id,from_date=data==null?null:data.range.from,to_date=data==null?null:data.range.to,complete=data==null?(bool?)null:data.complete,attachments=list.ToArray()};
             ValidateDraft(d);return d;
         }
         static int DraftCommand(Args a){
-            a.Only("--input","--text","--text-file","--subject","--body","--attach","--out");
+            a.Only("--input","--text","--text-file","--html-file","--fallback-text-file","--subject","--body","--attach","--out");
             string path=Path.GetFullPath(a.Required("--out"));
             Draft d=CreateDraft(a);
             if(path.EndsWith(".eml",StringComparison.OrdinalIgnoreCase)){
@@ -222,77 +233,76 @@ namespace XLedger.Mail {
             return 0;
         }
         static int Preview(Args a){
-            a.Only("--draft","--profile","--out");
+            a.Only("--draft","--profile","--account","--to","--out");
             Draft d=LoadDraft(a.Required("--draft"));
-            Profile p=a.Has("--profile")?LoadProfile(a.Required("--profile")):null;
+            Profile p=ResolveProfile(a,false);
             if(a.Has("--out")){
                 string path=a.Required("--out");if(File.Exists(path))throw new IOException("Preview output already exists.");
                 byte[] mime=Mime(d,p??Dummy());OutputData.WriteAtomic(path,s=>s.Write(mime,0,mime.Length));
             }
-            Console.WriteLine(OutputData.Json(new{status="preview",subject=d.subject,body=d.body,complete=d.complete,dataset_id=d.dataset_id,from=p==null?null:p.from,to=p==null?null:p.to,attachments=d.attachments.Select(x=>new{name=x.name,sha256=x.sha256,bytes=Convert.FromBase64String(x.bytes_base64).Length}).ToArray()}));
+            Console.WriteLine(OutputData.Json(new{status="preview",subject=d.subject,body=d.body,html_body=d.html_body,complete=d.complete,dataset_id=d.dataset_id,from=p==null?null:p.from,to=p==null?null:p.to,attachments=d.attachments.Select(x=>new{name=x.name,sha256=x.sha256,bytes=Convert.FromBase64String(x.bytes_base64).Length}).ToArray()}));
             return 0;
         }
         static string Key(Draft d,Profile p){
             // No random message ID or timestamp: regeneration with identical data/content is idempotent.
-            var canonical=new{mode=p.mode,endpoint=p.mode=="pickup"?p.pickup_directory:p.host.ToLowerInvariant()+":"+p.port.ToString(CultureInfo.InvariantCulture),from=p.from.ToLowerInvariant(),to=p.to.Select(x=>x.ToLowerInvariant()).ToArray(),subject=d.subject,body=d.body,from_date=d.from_date,to_date=d.to_date,complete=d.complete,attachments=d.attachments.Select(x=>new{x.name,x.sha256}).ToArray()};
+            var canonical=new{mode=p.mode,endpoint=p.mode=="pickup"?p.pickup_directory:p.host.ToLowerInvariant()+":"+p.port.ToString(CultureInfo.InvariantCulture),from=p.from.ToLowerInvariant(),to=p.to.Select(x=>x.ToLowerInvariant()).ToArray(),subject=d.subject,body=d.body,html_body=d.html_body,from_date=d.from_date,to_date=d.to_date,complete=d.complete,attachments=d.attachments.Select(x=>new{x.name,x.sha256}).ToArray()};
             return Sha(Utf8.GetBytes(JsonSerializer().Serialize(canonical)));
         }
         static int Send(Args a){
-            a.Only("--draft","--profile","--confirm","--allow-partial");
-            if(!a.Has("--confirm"))throw new ArgumentException("Send requires explicit --confirm after previewing the draft and profile.");
-            Draft d=LoadDraft(a.Required("--draft"));Profile p=LoadProfile(a.Required("--profile"));
+            a.Only("--draft","--profile","--account","--to","--confirm","--allow-partial","--input","--text","--text-file","--html-file","--fallback-text-file","--subject","--body","--attach");
+            if(a.Has("--draft")&&new[]{"--input","--text","--text-file","--html-file","--fallback-text-file","--subject","--body","--attach"}.Any(a.Has))throw new ArgumentException("Draft and direct content options cannot be combined.");
+            Draft d=a.Has("--draft")?LoadDraft(a.Required("--draft")):CreateDraft(a);
+            Profile p=ResolveProfile(a,true);
             if(d.complete==false&&!a.Has("--allow-partial"))throw new ArgumentException("Incomplete dataset: explicitly select --allow-partial to send.");
-            string key=Key(d,p),password=null;
-            if(p.mode=="smtp"&&p.password_env!=null){
-                password=Environment.GetEnvironmentVariable(p.password_env);
-                if(String.IsNullOrEmpty(password))throw new ArgumentException("SMTP credential environment variable is not configured.");
+            if(!a.Has("--confirm")){
+                if(Console.IsInputRedirected||Console.IsOutputRedirected)throw new ArgumentException("Noninteractive send requires --confirm after reviewing recipients and content.");
+                Console.WriteLine("From: "+p.from+"\nTo: "+String.Join(", ",p.to)+"\nSubject: "+d.subject+"\n\n"+d.body);
+                if(d.html_body!=null)Console.WriteLine("\nHTML body:\n"+d.html_body);
+                foreach(var attachment in d.attachments)Console.WriteLine("Attachment: "+attachment.name+" (SHA-256 "+attachment.sha256+")");
+                Console.Write("Type SEND to authorize this message: ");
+                if(Console.ReadLine()!="SEND")throw new ArgumentException("Send cancelled.");
             }
+            string key=Key(d,p);
+            // Definite configuration/auth/TLS failure occurs before pending is created.
+            IMailProvider provider=Provider(p);
             Directory.CreateDirectory(p.state_directory);
             string marker=Path.Combine(p.state_directory,key+".pending"),done=Path.Combine(p.state_directory,key+".sent");
             if(File.Exists(done)){Console.WriteLine(OutputData.Json(new{status="duplicate",delivery_id=key}));return 0;}
-            // A pending marker survives interruption/timeout. Do not automatically retry an ambiguous send.
+            if(File.Exists(marker)){Console.Error.WriteLine(OutputData.Json(new{status="uncertain_or_in_progress",delivery_id=key}));return 3;}
             try {
-                using(var f=new FileStream(marker,FileMode.CreateNew,FileAccess.Write,FileShare.None)){
-                    byte[] b=Utf8.GetBytes(DateTime.UtcNow.ToString("o",CultureInfo.InvariantCulture));f.Write(b,0,b.Length);f.Flush(true);
-                }
-            } catch(IOException) {
-                if(File.Exists(done)){Console.WriteLine(OutputData.Json(new{status="duplicate",delivery_id=key}));return 0;}
-                if(File.Exists(marker)){Console.Error.WriteLine(OutputData.Json(new{status="uncertain_or_in_progress",delivery_id=key}));return 3;}
-                throw;
-            }
-            if(File.Exists(done)){File.Delete(marker);Console.WriteLine(OutputData.Json(new{status="duplicate",delivery_id=key}));return 0;}
-            try {
-                if(p.mode=="pickup"){
-                    Directory.CreateDirectory(p.pickup_directory);
-                    byte[] mime=Mime(d,p);
-                    string outPath=Path.Combine(p.pickup_directory,key+".eml");
-                    if(File.Exists(outPath))throw new IOException("Pickup file already exists.");
-                    OutputData.WriteAtomic(outPath,s=>s.Write(mime,0,mime.Length));
-                }else{
-                    using(var client=new SmtpClient(p.host,p.port)){
-                        client.EnableSsl=true;client.UseDefaultCredentials=false;client.Timeout=30000;
-                        if(password!=null)client.Credentials=new NetworkCredential(p.username,password);
-                        using(var m=Message(d,p))client.Send(m);
+                provider.Authenticate(p);
+                try {
+                    using(var f=new FileStream(marker,FileMode.CreateNew,FileAccess.Write,FileShare.None)){
+                        byte[] b=Utf8.GetBytes(DateTime.UtcNow.ToString("o",CultureInfo.InvariantCulture));f.Write(b,0,b.Length);f.Flush(true);
                     }
+                } catch(IOException) {
+                    if(File.Exists(done)){Console.WriteLine(OutputData.Json(new{status="duplicate",delivery_id=key}));return 0;}
+                    if(File.Exists(marker)){Console.Error.WriteLine(OutputData.Json(new{status="uncertain_or_in_progress",delivery_id=key}));return 3;}
+                    throw;
                 }
-                File.Move(marker,done);
-                Console.WriteLine(OutputData.Json(new{status=p.mode=="pickup"?"picked_up":"sent",delivery_id=key}));
-                return 0;
-            }catch{
-                Console.Error.WriteLine(OutputData.Json(new{status="uncertain",delivery_id=key,reason="Delivery did not return a confirmed result; inspect transport and receipt before any manual recovery."}));
-                return 3;
-            }
+                if(File.Exists(done)){File.Delete(marker);Console.WriteLine(OutputData.Json(new{status="duplicate",delivery_id=key}));return 0;}
+                try {
+                    provider.Send(d,p,key);
+                    File.Move(marker,done);
+                    Console.WriteLine(OutputData.Json(new{status=p.mode=="pickup"?"picked_up":"sent",delivery_id=key}));return 0;
+                }catch{
+                    Console.Error.WriteLine(OutputData.Json(new{status="uncertain",delivery_id=key,reason="Delivery did not return a confirmed result; inspect transport and receipt before manual recovery."}));return 3;
+                }
+            }finally{provider.Dispose();}
         }
         static int Main(string[] argv){
             Console.OutputEncoding=Utf8;
             try{
                 if(argv.Length==0||argv[0]=="help"||argv[0]=="--help"){
-                    Console.WriteLine("draft --input dataset.json | --text TEXT | --text-file PATH [--subject TEXT] [--attach PATH ...] --out DRAFT.json|DRAFT.eml");
-                    Console.WriteLine("preview --draft DRAFT [--profile PROFILE.json] [--out PREVIEW.eml]");
-                    Console.WriteLine("send --draft DRAFT --profile PROFILE.json --confirm [--allow-partial]");
+                    Console.WriteLine("setup [--provider NAME] | accounts list|test|default|remove|reauthorize [ALIAS]");
+                    Console.WriteLine("draft --input dataset.json | --text TEXT | --text-file PATH | --html-file PATH [--subject TEXT] [--attach PATH ...] --out DRAFT.json|DRAFT.eml");
+                    Console.WriteLine("preview --draft DRAFT [--account NAME | --profile PROFILE.json] [--to EMAIL] [--out PREVIEW.eml]");
+                    Console.WriteLine("send --text-file PATH | --html-file PATH | --draft DRAFT [--account NAME | --profile PROFILE.json] [--to EMAIL] [--confirm] [--allow-partial]");
                     return 0;
                 }
+                if(argv[0]=="accounts")return AccountCommand(argv);
                 var a=new Args(argv,1);
+                if(argv[0]=="setup")return Setup(a);
                 switch(argv[0]){case "draft":return DraftCommand(a);case "preview":return Preview(a);case "send":return Send(a);default:throw new ArgumentException("Unknown command.");}
             }catch(Exception ex){
                 // Avoid echoing private address/credential/message content from mail or I/O exceptions.

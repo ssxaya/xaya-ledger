@@ -1,5 +1,7 @@
 ﻿param([string]$Exe = (Join-Path $PSScriptRoot '..\..\dist\xledger-deliver-mail.exe'))
 $ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding=[Text.Encoding]::UTF8
+$OutputEncoding=[Text.Encoding]::UTF8
 $Exe = (Resolve-Path -LiteralPath $Exe).Path
 $base = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
 $tmp = Join-Path $base ('xledger-mail-tests-' + [guid]::NewGuid().ToString('N'))

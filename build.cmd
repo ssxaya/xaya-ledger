@@ -8,7 +8,7 @@ if errorlevel 1 exit /b %errorlevel%
 if errorlevel 1 exit /b %errorlevel%
 "%FR%\csc.exe" /nologo /target:exe /platform:x64 /optimize+ /out:dist\xledger-gen-basic.exe /r:"%FR%\System.Web.Extensions.dll" generators\basic\Program.cs output\common\OutputData.cs
 if errorlevel 1 exit /b %errorlevel%
-"%FR%\csc.exe" /nologo /target:exe /platform:x64 /optimize+ /out:dist\xledger-deliver-mail.exe /r:"%FR%\System.Web.Extensions.dll" delivery\email\Program.cs output\common\OutputData.cs
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File delivery\email\build.ps1
 if errorlevel 1 exit /b %errorlevel%
 "%FR%\csc.exe" /nologo /target:exe /platform:x64 /optimize+ /out:dist\xledger-gen-document.exe /r:"%FR%\System.Web.Extensions.dll" /r:"%FR%\System.IO.Compression.dll" /r:"%FR%\System.IO.Compression.FileSystem.dll" generators\document\Program.cs output\common\OutputData.cs
 if errorlevel 1 exit /b %errorlevel%

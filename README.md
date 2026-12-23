@@ -20,14 +20,14 @@
 
 ## 构建
 
-环境：Windows 10/11 x64、.NET Framework 4.x、Windows SQLite (`winsqlite3.dll`)。
+环境：Windows 10/11 x64、.NET Framework 4.8、Windows SQLite (`winsqlite3.dll`)。
 
 ```bat
 build.cmd
 cd dist
 ```
 
-生成的 EXE 位于 `dist/`。默认数据库为 `dist/data/ledger.sqlite`，使用 `--db` 指定其他数据库路径。
+生成的 EXE 位于 `dist/`。邮件依赖在构建时从 NuGet 下载至独立目录 `dist/mail-libs/`。默认数据库为 `dist/data/ledger.sqlite`，使用 `--db` 指定其他数据库路径。
 
 ## 使用
 
@@ -92,7 +92,7 @@ xledger.exe ingest --file capture.json
 | xledger-gen-basic | TXT、CSV、JSON |
 | xledger-gen-document | XLSX、Markdown |
 | xledger-gen-report | HTML 可视化报告 |
-| xledger-deliver-mail | 邮件草稿、附件及投递 |
+| xledger-mail | 独立邮件投递、发件账户配置（兼容 xledger-deliver-mail） |
 
 在 dist 目录执行：
 
@@ -107,13 +107,29 @@ xledger.exe ingest --file capture.json
     .\xledger-gen-document.exe --input dataset.json --format xlsx --out ledger.xlsx
     .\xledger-gen-report.exe --input dataset.json --format html --out ledger.html
 
-### 邮件
+### 邮件投递
 
-    .\xledger-deliver-mail.exe draft --input dataset.json --attach ledger.csv --out draft.eml
-    .\xledger-deliver-mail.exe preview --draft draft.eml --profile profile.json
-    .\xledger-deliver-mail.exe send --draft draft.eml --profile profile.json --confirm
+邮件投递器与生成器并列，支持直接发送文件内容、附件或 Dataset 邮件表格；配置多个发件账户、默认发件与收件人。
 
-支持纯文本、TXT/CSV/JSON 等附件、本地 pickup 模拟投递和 SMTP STARTTLS。邮件账户、收件人及配置见 [投递器使用说明](delivery/email/README.md)。
+首次配置：
+
+```powershell
+.\xledger-mail.exe setup
+```
+
+日常发送：
+
+```powershell
+# CSV 作为正文
+.\xledger-mail.exe send --to recipient@example.invalid --text-file ledger.csv
+# CSV 作为附件
+.\xledger-mail.exe send --to recipient@example.invalid --attach ledger.csv
+# HTML 邮件表格
+.\xledger-mail.exe send --to recipient@example.invalid --input dataset.json --body html
+```
+
+提供 Gmail、Outlook/Hotmail、QQ、163 和自定义 SMTP 配置预设。发件授权按所选邮箱配置，凭据以 Windows 当前用户 DPAPI 保护。账户管理、邮件草稿、预览、真实邮箱授权及自动化配置详见[投递器使用说明](delivery/email/README.md)。
+
 
 ### 扩展
 
@@ -138,7 +154,7 @@ xledger.exe ingest --file capture.json
 .\xledger.exe benchmark --rows 2000
 ```
 
-在仓库根目录运行 `tests/run.ps1`、`tests/output.ps1`、`delivery/email/test.ps1` 执行 CLI 集成及邮件模拟测试。运行 `tests/benchmark-output.ps1` 进行输出性能测试。
+在仓库根目录运行 `tests/run.ps1`、`tests/output.ps1`、`delivery/email/test.ps1` 执行 CLI 集成及邮件模拟测试。运行 `delivery/email/test-upgrade.ps1`、`delivery/email/test-local-smtp.ps1` 验证新账户流程与本地 TLS SMTP。运行 `tests/benchmark-output.ps1` 进行输出性能测试。
 
 ## License
 
