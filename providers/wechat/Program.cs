@@ -59,7 +59,7 @@ internal static partial class Program {
             var observed=r.Observed.Count>0?r.Observed:r.Rows;var selected=observed.Where(x=>x.Date==null||(from==null||String.CompareOrdinal(x.Date,from)>=0)&&String.CompareOrdinal(x.Date,to)<=0).ToList();
             var verified=new HashSet<string>(r.Verified.Where(x=>(from==null||String.CompareOrdinal(x,from)>=0)&&String.CompareOrdinal(x,to)<=0));
             // Only certify empty gaps bounded by the verified continuous top-to-bottom read.
-            if(verified.Count>0&&focus){
+            if(verified.Count>0&&focus&&r.Complete){
                 string first=verified.Min();
                 if(from!=null&&r.Complete&&(r.DateBoundaryConfirmed||Covers(r.Rows,from)))first=from;
                 var actual=new HashSet<string>(r.Rows.Select(x=>x.Date));

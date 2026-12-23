@@ -242,6 +242,13 @@ namespace WeChatBookViewer {
         static bool Covers(List<Row> rows,string cutoff) {
             return cutoff!=null && rows.Count>0 && String.CompareOrdinal(rows[rows.Count-1].Date,cutoff)<0;
         }
+        // Keep only the requested prefix and its immediately older date header. History already
+        // loaded by the source is not evidence about correctness of an earlier, unrequested month.
+        static string[] ScopePrefix(string[] lines,string cutoff,out bool boundary){
+            boundary=false;if(cutoff==null)return lines;var dates=ResolveDays(lines);
+            for(int i=0;i<dates.Length;i++)if(dates[i]!=null&&String.CompareOrdinal(dates[i],cutoff)<0){boundary=true;return lines.Take(i+1).ToArray();}
+            return lines;
+        }
         static RangeResult Scan(string cutoff,int maxPages,int maxRecords) {
             var result=new RangeResult(); var watch=Stopwatch.StartNew(); GuardCapture();
             var page=FindPage(FindWindow());
@@ -264,22 +271,25 @@ namespace WeChatBookViewer {
             int y=int.Parse(ym.Groups[1].Value), mth=int.Parse(ym.Groups[2].Value); if(y!=ChinaToday().Year||mth!=ChinaToday().Month)throw new InvalidOperationException("顶部年月不是本月，可能筛选了历史月份。请手动切回最新月份再采集。");
             int stalled=0, endStable=0;
             try { for(int step=0;step<=maxPages;step++) { if(CancelCapture || (QuietCapture && !SafeQuiet(FindWindow()))){result.Reason="用户取消或后台会话变化，保留已验证记录";return result;}
-                List<Row> parsed=null;List<Row> unverified=null;
+                List<Row> parsed=null;List<Row> unverified=null;Check unverifiedCheck=null;bool scopedBoundary=false;
                 for(int retry=0;retry<10;retry++) {
                     try {
                         page=FindPage(FindWindow()); lines=GetTextNodes(page);
-                        var candidateAll=ParseObserved(lines);var candidate=candidateAll.Where(x=>x.Date!=null).ToList();if(candidateAll.Count>0&&AllFilter(page,lines))unverified=candidateAll;
-                        if(candidate.Count>0 && AllFilter(page,lines) && DateOrder(candidate) && Prefix(result.Rows,candidate) && CheckSnapshot(lines,candidate,y,mth).CoverageOk) {
+                        bool boundary;lines=ScopePrefix(lines,cutoff,out boundary);scopedBoundary=boundary||BoundedBoundary;
+                        var candidateAll=ParseObserved(lines);var candidate=candidateAll.Where(x=>x.Date!=null).ToList();
+                        var check=CheckSnapshot(lines,candidate,y,mth);
+                        if(candidateAll.Count>0&&AllFilter(page,lines)&&DateOrder(candidate)&&Prefix(result.Rows,candidate)){unverified=candidateAll;unverifiedCheck=check;}
+                        if(candidate.Count>0 && AllFilter(page,lines) && DateOrder(candidate) && Prefix(result.Rows,candidate) && check.CoverageOk) {
                             parsed=candidate;break;
                         }
                     } catch(InvalidOperationException) {} catch(ElementNotAvailableException) {} catch(System.Runtime.InteropServices.COMException) {}
                     Thread.Sleep(500);
                 }
-                if(parsed==null) {if(unverified!=null){result.Observed=unverified;result.Verified.Clear();result.Totals.Clear();result.Complete=false;}result.Reason="列表刷新、顺序、前缀或逐日小计核对未通过；保留待核验观察";return result;}
+                if(parsed==null) {if(unverified!=null){result.Observed=unverified;result.Rows=unverified.Where(x=>x.Date!=null).ToList();result.Totals=unverifiedCheck.Totals;result.Verified=new HashSet<string>(result.Totals.Keys);result.Complete=false;}result.Reason=unverifiedCheck==null?"列表刷新、顺序或前缀核对未通过；保留上一可靠结果":"部分日小计未通过；已核验日保留，异常日待复查（匹配日 "+unverifiedCheck.MatchedDays+"，不匹配日 "+unverifiedCheck.UnmatchedDays+"，缺失日期依据 "+unverifiedCheck.MissingDayHeaders+"）";return result;}
                 if(CancelCapture || (QuietCapture && !SafeQuiet(FindWindow()))) {result.Reason="用户取消或前台条件改变，保留上一可靠结果";return result;} bool growth=parsed.Count>result.Rows.Count;
                 result.Rows=parsed;result.Observed=parsed; result.Totals=CheckSnapshot(lines,parsed,y,mth).Totals; result.Verified=new HashSet<string>(result.Totals.Keys); result.Steps=step; ReportProgress(step,parsed.Count,parsed[parsed.Count-1].Date,maxRecords,watch); if(maxRecords>0 && parsed.Count>=maxRecords) {LimitResult(result,maxRecords);return result;}
                 
-                if(BoundedBoundary||Covers(parsed,cutoff)){result.Complete=true;result.DateBoundaryConfirmed=true;result.Reason="已确认请求起始日之前的日期边界";return result;}
+                if(scopedBoundary||Covers(parsed,cutoff)){result.Complete=true;result.DateBoundaryConfirmed=true;result.Reason="已确认请求起始日之前的日期边界";return result;}
                 bool loadMarker=lines.Any(s=>s=="上滑加载更多" || s.Contains("加载更多") || s.Contains("正在加载"));
                 bool explicitEnd=lines.Any(s=>s=="没有更多了" || s=="没有更多" || s=="已全部加载" || s=="已加载全部" || s=="到底了" || s=="没有更多记录了" || s=="已无更多记录");
                 scroll=PageScroll(page);
@@ -337,7 +347,9 @@ namespace WeChatBookViewer {
             Assert(!mc.CoverageOk&&!mc.Totals.ContainsKey("2026-12-21"),"nonzero missing details not zero");
             var zero=missing.Select(x=>x=="4.00"?"0.00":x).ToArray();
             Assert(CheckSnapshot(zero,mr,2026,12).CoverageOk&&CheckSnapshot(zero,mr,2026,12).Totals.ContainsKey("2026-12-21"),"explicit empty day");
-            RemainingReadControls=5;Assert(!DebitReadControls(6)&&RemainingReadControls==5,"reject before fetching names");Assert(DebitReadControls(3)&&RemainingReadControls==2&&!DebitReadControls(3),"cumulative conservative read budget");RemainingReadControls=-1;Console.WriteLine("PASS: 18 additional range/audit tests");return 0;
+            RemainingReadControls=5;Assert(!DebitReadControls(6)&&RemainingReadControls==5,"reject before fetching names");Assert(DebitReadControls(3)&&RemainingReadControls==2&&!DebitReadControls(3),"cumulative conservative read budget");RemainingReadControls=-1;bool bound;var clipped=ScopePrefix(missing,"2026-12-22",out bound);var clipRows=ParseAnchored(clipped,2026,12);Assert(bound&&clipRows.Count==1&&CheckSnapshot(clipped,clipRows,2026,12).CoverageOk,"unrequested older bad day does not affect range");var unsigned=new[]{"2026年12月","12月22日","出","1.00","入","0.00","购物","09:00","A","-1.00","理财","09:20","B","20.00","12月21日"};
+            var ur=ParseAnchored(unsigned,2026,12);Assert(ur.Count==2&&Direction(ur[1])=="unknown"&&CheckSnapshot(unsigned,ur,2026,12).CoverageOk,"unsigned transaction retained without assigning its direction");
+            Console.WriteLine("PASS: 20 additional range/audit tests");return 0;
         }
 
 
@@ -348,13 +360,13 @@ namespace WeChatBookViewer {
         static Check CheckSnapshot(string[] lines, List<Row> rows, int year, int month, bool includeOldest=false) {
             var result=new Check { TimeLabels=lines.Count(l=>Time.IsMatch(Clean(l))), Rows=rows.Count };
             var dates=ResolveDays(lines);var dayTotals=new Dictionary<string,decimal[]>();
-            var headers=new HashSet<string>();string tail=null;
+            var headers=new HashSet<string>();var timeCounts=new Dictionary<string,int>();string tail=null,current=null;bool orderOk=true;
             for(int i=0;i<lines.Length;i++) {
-                if(!Day.IsMatch(Clean(lines[i])))continue;
-                string date=dates[i];if(date==null){result.MissingDayHeaders++;continue;}
-                if(tail!=null&&String.CompareOrdinal(date,tail)>0){result.UnmatchedDays++;continue;}
+                if(!Day.IsMatch(Clean(lines[i]))){if(YearMonth.IsMatch(Clean(lines[i])))current=null;else if(current!=null&&Time.IsMatch(Clean(lines[i]))){int n;timeCounts.TryGetValue(current,out n);timeCounts[current]=n+1;}continue;}
+                string date=dates[i];current=date;if(date==null){result.MissingDayHeaders++;continue;}
+                if(tail!=null&&String.CompareOrdinal(date,tail)>0){result.UnmatchedDays++;orderOk=false;continue;}
                 tail=date;
-                if(!headers.Add(date)){result.UnmatchedDays++;continue;}
+                if(!headers.Add(date)){result.UnmatchedDays++;orderOk=false;continue;}
                 if(i+4>=lines.Length || Clean(lines[i+1])!="出" || Clean(lines[i+3])!="入")continue;
                 decimal outTotal,inTotal;
                 if(decimal.TryParse(MoneySigns.Replace(Clean(lines[i+2]),""),NumberStyles.Number,CultureInfo.InvariantCulture,out outTotal) &&
@@ -372,10 +384,10 @@ namespace WeChatBookViewer {
                 result.CheckedDays++;
                 var outSum=g.Where(r=>Direction(r)=="expense").Sum(r=>Math.Abs(r.Amount));
                 var inSum=g.Where(r=>Direction(r)=="income").Sum(r=>Math.Abs(r.Amount));
-                if(outSum==totals[0]&&inSum==totals[1]&&g.Count(x=>Direction(x)=="unknown")==0){result.MatchedDays++;result.Totals[date]=totals;}
+                int labels;timeCounts.TryGetValue(date,out labels);if(outSum==totals[0]&&inSum==totals[1]&&labels==g.Count){result.MatchedDays++;result.Totals[date]=totals;}
                 else result.UnmatchedDays++;
             }
-            return result;
+            if(!orderOk)result.Totals.Clear();return result;
         }
         static void ReportProgress(int step,int count,string date,int cap,Stopwatch watch) { if(QuietCapture)return;
             if(Console.IsErrorRedirected) {
